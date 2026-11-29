@@ -2,15 +2,27 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { OrderSide } = require('@staratlas/factory');
 const {
+  GmMarketBot,
   buildBotConfig,
   findImmediateBuyOrder,
   calculateTargetBuyPrice,
   calculateTargetSellPrice,
   parseAssetRules,
 } = require('../dist/bot');
+const { GM_MARKET_ASSET_REGISTRY } = require('../dist/asset-registry');
 
 const IRON_ORE = 'Iron Ore:FeorejFjRRAfusN9Fg3WjEZ1dRCf74o6xwT5vDt3R34J';
+const CLAIM_STAKE = 'Claim Stake Tier 2:2piSPCxbuibsraBnnK4M5rGeHSraNe2oiD8hDw42bPKq';
+const ATLAS = 'ATLASXmbPQxBUYbxPsV97usA3fPQYEqzQBUHgiFCUsXx';
+const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const OPERATOR_CONFIG = {
+  AEPHIA_API_KEY: 'test',
+  RPC_URL: 'https://rpc.invalid',
+  HOT_WALLET_SECRET: '00'.repeat(32),
+};
+const silentLogger = { info() {}, warn() {}, error() {} };
 
 function order({ owner = 'other-wallet', price, quantity = 100 }) {
   return { owner, uiPrice: price, orderQtyRemaining: quantity };
@@ -40,6 +52,60 @@ test('strategy rows expand into bounded buy and sell rules', () => {
     { side: 'buy', quantity: 100, limit: 100, price: 0.8, minPrice: 0.5, maxPrice: 0.8 },
     { side: 'sell', quantity: 10, limit: 100, price: 1.1, minPrice: 1.1, maxPrice: 1.5 },
   ]);
+});
+
+test('structure rules explicitly opt into the ATLAS market', async (t) => {
+  const config = buildBotConfig({ ...OPERATOR_CONFIG, assetRules: [{
+    asset: CLAIM_STAKE,
+    group: 'structures',
+    minQuantity: '1',
+    maxQuantity: '2',
+    maxBuyPrice: '1200',
+    minSellPrice: '1400',
+  }] });
+  const bot = new GmMarketBot(config, silentLogger);
+  t.after(() => bot.stop());
+  const captured = [];
+  bot.readMarketOrderSnapshot = async () => ({});
+  bot.processSellRule = async (resource, _quantity, _price, quoteMint) => {
+    captured.push(['sell', resource.mint.toBase58(), quoteMint.toBase58()]);
+  };
+  bot.processBuyRule = async (_rule, _index, resource, quoteMint) => {
+    captured.push(['buy', resource.mint.toBase58(), quoteMint.toBase58()]);
+  };
+
+  assert.deepEqual(config.assetRules.map((rule) => rule.group), ['structures', 'structures']);
+  await bot.runCycle();
+  const [, mint] = CLAIM_STAKE.split(':');
+  assert.deepEqual(captured, [['sell', mint, ATLAS], ['buy', mint, ATLAS]]);
+
+  const legacyBot = new GmMarketBot(buildBotConfig(OPERATOR_CONFIG), silentLogger);
+  t.after(() => legacyBot.stop());
+  const legacyMints = [];
+  legacyBot.processLegacyResource = async (resource) => {
+    legacyMints.push(resource.mint.toBase58());
+  };
+  await legacyBot.runCycle();
+  assert.deepEqual(legacyMints, GM_MARKET_ASSET_REGISTRY.filter((entry) => entry.group !== 'structures').map((entry) => entry.mint));
+});
+
+test('structure-rule cancellation skips USDC orders on the same mint', async (t) => {
+  const bot = new GmMarketBot(buildBotConfig(OPERATOR_CONFIG), silentLogger);
+  t.after(() => bot.stop());
+  const atlasOrder = { id: 'atlas-order', orderType: OrderSide.Sell, currencyMint: ATLAS, uiPrice: 1400 };
+  const usdcOrder = { id: 'usdc-order', orderType: OrderSide.Sell, currencyMint: USDC, uiPrice: 1 };
+  const cancelled = [];
+  bot.gm.getOpenOrdersForPlayerAndAsset = async () => cancelled.length ? [usdcOrder] : [usdcOrder, atlasOrder];
+  bot.cancelOrder = async (order) => {
+    cancelled.push(order.id);
+    return 'test-signature';
+  };
+  bot.detectFills = async (_resource, _side, refreshedOrders) => assert.deepEqual(refreshedOrders, []);
+  bot.appendLog = async () => {};
+
+  const result = await bot.cancelActiveOrderForRule(CLAIM_STAKE, 'sell');
+  assert.equal(result.status, 'cancelled');
+  assert.deepEqual(cancelled, ['atlas-order']);
 });
 
 test('invalid strategy boundaries fail closed', () => {

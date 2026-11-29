@@ -100,8 +100,16 @@ const SHIP_START = 'Busan Pulse';
 const SHIP_END = 'Rainbow Phi';
 const SHIP_PARTS_START = 'Fimbul Airbike (ship parts)';
 const SHIP_PARTS_END = 'Rainbow Phi (ship parts)';
-const ASSET_RULE_GROUP_ORDER = ['raw', 'components', 'crew-packs', 'ships', 'ship-parts'];
-const ASSET_RULE_GROUPS = new Set(['raw', 'components', 'crew-packs', 'ships', 'ship-parts']);
+const ASSET_RULE_GROUP_ORDER = ['raw', 'components', 'crew-packs', 'ships', 'ship-parts', 'structures'];
+const ASSET_RULE_GROUPS = new Set(ASSET_RULE_GROUP_ORDER);
+const ASSET_RULE_GROUP_LABELS = {
+  raw: 'raw material',
+  components: 'component',
+  'crew-packs': 'crew pack',
+  ships: 'ship',
+  'ship-parts': 'ship part',
+  structures: 'structure',
+};
 
 function setRunning(running) {
   startBtn.disabled = running;
@@ -244,10 +252,11 @@ function parseResources(rawValue) {
     .map((entry) => entry.trim())
     .filter(Boolean)
     .map((entry) => {
-      const [name, mint] = entry.split(':').map((part) => part.trim());
+      const [name, mint, group] = entry.split(':').map((part) => part.trim());
       return {
         value: name ? `${name}:${mint ?? ''}` : entry,
         label: name || entry,
+        group,
       };
     })
     .filter((entry) => entry.value && entry.label);
@@ -284,6 +293,9 @@ function getResourceOptions(group = activeAssetRuleGroup) {
   if (group === 'crew-packs') {
     return sliceOptionsByNameRange(options, CREW_PACK_START, CREW_PACK_END);
   }
+  if (group === 'structures') {
+    return options.filter((option) => option.group === group);
+  }
   return sliceOptionsByNameRange(options, RAW_MATERIAL_START, RAW_MATERIAL_END);
 }
 
@@ -303,6 +315,9 @@ function getAssetRuleGroupForAsset(asset) {
   const crewPacks = new Set(getResourceOptions('crew-packs').map((option) => option.value));
   if (crewPacks.has(asset)) {
     return 'crew-packs';
+  }
+  if (getResourceOptions('structures').some((option) => option.value === asset)) {
+    return 'structures';
   }
   return 'raw';
 }
@@ -501,16 +516,7 @@ function renderAssetRuleRows() {
   }
 
   if (!visibleRows.length) {
-    const groupLabel =
-      activeAssetRuleGroup === 'ships'
-        ? 'ship'
-        : activeAssetRuleGroup === 'ship-parts'
-          ? 'ship part'
-          : activeAssetRuleGroup === 'components'
-            ? 'component'
-            : activeAssetRuleGroup === 'crew-packs'
-              ? 'crew pack'
-              : 'raw material';
+    const groupLabel = ASSET_RULE_GROUP_LABELS[activeAssetRuleGroup];
     appendEmptyState(assetRulesBody, `No ${groupLabel} rules yet. Use + Add Row.`, emptyColspan);
     return;
   }
@@ -1434,7 +1440,7 @@ for (const button of tabButtons) {
 
 for (const button of assetRuleTabButtons) {
   button.addEventListener('click', () => {
-    activeAssetRuleGroup = ['components', 'crew-packs', 'ships', 'ship-parts'].includes(button.dataset.assetRuleGroup)
+    activeAssetRuleGroup = ASSET_RULE_GROUPS.has(button.dataset.assetRuleGroup)
       ? button.dataset.assetRuleGroup
       : 'raw';
     for (const tabButton of assetRuleTabButtons) {
