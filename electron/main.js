@@ -44,7 +44,12 @@ const { readState: readRpcLimiterState, writeStateSync: writeRpcLimiterStateSync
 const { applyRpcLimiterSettings, resolveLimiterConnectionUrls } = require('./rpc-limiter-settings-policy');
 const { migrateLegacyRuntimeData, resolveRuntimeDataDir } = require('./runtime-data-policy');
 const { GmMarketBot, buildBotConfig, getEditableConfigFromEnv, EDITABLE_CONFIG_KEYS } = require('../dist/bot');
-const { formatAssetRegistryResourceList, loadAssetRegistryForAephiaKey } = require('../dist/asset-registry');
+const {
+  STRUCTURE_PRICE_CURRENCY,
+  formatAssetRegistryResourceList,
+  loadAssetRegistryForAephiaKey,
+  pauseLegacyStructureRules,
+} = require('../dist/asset-registry');
 
 let mainWindow = null;
 let bot = null;
@@ -631,7 +636,7 @@ async function loadLocalSettings() {
       await saveSecretSettings(migratedSecrets);
       await writeJsonAtomic(getSettingsPath(), publicConfig);
     }
-    return { ...publicConfig, ...migratedSecrets };
+    return pauseLegacyStructureRules({ ...publicConfig, ...migratedSecrets });
   } catch (err) {
     if (err?.code === 'ENOENT') return { ...(await loadSecretSettings()) };
     throw err;
@@ -657,6 +662,7 @@ async function saveLocalSettings(payload) {
   }
 
   filtered.ASSET_RULE_ROWS = normalizeAssetRules(payload?.assetRules ?? current.ASSET_RULE_ROWS ?? []);
+  filtered.STRUCTURE_PRICE_CURRENCY = STRUCTURE_PRICE_CURRENCY;
   const secrets = mergeSensitiveConfig(current, submittedSecrets);
   await saveSecretSettings(secrets);
   await writeJsonAtomic(getSettingsPath(), filtered);

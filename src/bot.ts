@@ -9,6 +9,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import {
   GM_MARKET_ASSET_REGISTRY,
+  STRUCTURE_MINTS,
   formatAssetRegistryResourceList,
   findAssetRegistryEntryForGroupAndName,
   type AssetRegistryGroup,
@@ -587,6 +588,7 @@ type OrderSnapshot = {
   remaining: number;
   quantity?: number;
   updatedAt?: string;
+  currency?: 'ATLAS' | 'USDC';
 };
 
 type ResourceSideOrderState = {
@@ -1225,18 +1227,15 @@ function decodeSecret(secret: string): Uint8Array {
 }
 
 function getQuoteMintForResource(resource: ResourceConfig): PublicKey {
-  const isShipMarket =
-   SHIP_MINTS.has(resource.mint.toBase58()) || resource.name.endsWith(SHIP_PART_SUFFIX) || resource.name === SHIP_START_NAME || resource.name === SHIP_END_NAME;
-  return isShipMarket ? QUOTE_USDC_MINT : QUOTE_ATLAS_MINT;
+  const mint = resource.mint.toBase58();
+  const usesUsdc = STRUCTURE_MINTS.has(mint) || SHIP_MINTS.has(mint) ||
+    resource.name.endsWith(SHIP_PART_SUFFIX) || resource.name === SHIP_START_NAME || resource.name === SHIP_END_NAME;
+  return usesUsdc ? QUOTE_USDC_MINT : QUOTE_ATLAS_MINT;
 }
 
 function getQuoteMintForRule(rule: AssetRuleConfig, resource?: ResourceConfig): PublicKey {
-  if (rule.group === 'ships' || rule.group === 'ship-parts') {
+  if (rule.group === 'ships' || rule.group === 'ship-parts' || rule.group === 'structures') {
     return QUOTE_USDC_MINT;
-  }
-
-  if (rule.group === 'structures') {
-    return QUOTE_ATLAS_MINT;
   }
 
   return resource ? getQuoteMintForResource(resource) : QUOTE_ATLAS_MINT;
@@ -1600,16 +1599,24 @@ export function reconcileUnconfiguredOrderSide(
   };
 
   for (const order of currentOrders) {
-    nextSideState.openOrders[order.id] = {
-      price: order.uiPrice,
-      remaining: getOrderRemainingQuantity(order),
-      quantity: getOrderTrackedQuantity(order),
-      updatedAt,
-    };
+    nextSideState.openOrders[order.id] = getOrderSnapshot(order, updatedAt);
   }
 
   resourceState[side] = nextSideState;
   state[mintKey] = resourceState;
+}
+
+function getOrderSnapshot(order: Order, updatedAt: string): OrderSnapshot {
+  const snapshot: OrderSnapshot = {
+    price: order.uiPrice,
+    remaining: getOrderRemainingQuantity(order),
+    quantity: getOrderTrackedQuantity(order),
+    updatedAt,
+  };
+  if (order.currencyMint) {
+    snapshot.currency = isOrderForQuoteMint(order, QUOTE_USDC_MINT) ? 'USDC' : 'ATLAS';
+  }
+  return snapshot;
 }
 
 export function removeTrackedOrder(
@@ -2011,10 +2018,9 @@ export class GmMarketBot {
   async cancelActiveOrderForRule(asset: string, side: AssetRuleSide): Promise<CancelOrderResult> {
     const normalizedSide = parseAssetRuleSide(side, 'cancelOrder.side');
     const resource = parseResourceEntry(asset, 'cancelOrder.asset');
-    const mint = resource.mint.toBase58();
-    const isStructure = GM_MARKET_ASSET_REGISTRY.some((entry) => entry.group === 'structures' && entry.mint === mint);
+    const isStructure = STRUCTURE_MINTS.has(resource.mint.toBase58());
     const matchesRule = (order: Order) => order.orderType === getSideOrderType(normalizedSide) &&
-      (!isStructure || isOrderForQuoteMint(order, QUOTE_ATLAS_MINT));
+      (!isStructure || isOrderForQuoteMint(order, getQuoteMintForResource(resource)));
     const cancelledIds = new Set<string>();
 
     try {
@@ -2239,7 +2245,8 @@ export class GmMarketBot {
   }
 
   private async cancelOrder(order: Order, resource: ResourceConfig, side: AssetRuleSide, cancelledIds: Set<string>): Promise<string> {
-    this.logger.info(`Cancelling ${side} order for ${resource.name} ${order.id} at ${order.uiPrice} ATLAS`);
+    const currency = isOrderForQuoteMint(order, QUOTE_USDC_MINT) ? 'USDC' : 'ATLAS';
+    this.logger.info(`Cancelling ${side} order for ${resource.name} ${order.id} at ${order.uiPrice} ${currency}`);
     const { transaction, signers } = await this.gm.getCancelOrderTransaction(
       this.connection,
       new PublicKey(order.id),
@@ -2467,12 +2474,7 @@ export class GmMarketBot {
     const now = new Date().toISOString();
 
     for (const order of currentOrders) {
-      nextSideState.openOrders[order.id] = {
-        price: order.uiPrice,
-        remaining: getOrderRemainingQuantity(order),
-        quantity: getOrderTrackedQuantity(order),
-        updatedAt: now,
-      };
+      nextSideState.openOrders[order.id] = getOrderSnapshot(order, now);
     }
 
     for (const orderId of stillOpenOrderIds) {
@@ -2863,7 +2865,8 @@ export class GmMarketBot {
 
     const quoteMint = quoteMintOverride ?? getQuoteMintForResource(resource);
     const quoteSymbol = getQuoteSymbolForMint(quoteMint);
-    const isShipMarket = quoteMint.equals(QUOTE_USDC_MINT);
+    const isShipMarket = quoteMint.equals(QUOTE_USDC_MINT) &&
+      rules[0]?.rule.group !== 'structures' && !STRUCTURE_MINTS.has(resource.mint.toBase58());
     const allOrders = allOrdersRaw.filter((o) => o.orderType === OrderSide.Buy && isOrderForQuoteMint(o, quoteMint));
     const allSellOrders = allOrdersRaw.filter((o) => o.orderType === OrderSide.Sell && isOrderForQuoteMint(o, quoteMint));
     const myOrders = myOrdersRaw.filter((o) => o.orderType === OrderSide.Buy && isOrderForQuoteMint(o, quoteMint));
@@ -3342,7 +3345,8 @@ export class GmMarketBot {
   private buildOpenOrdersSnapshotFromState(resource: ResourceConfig, updatedAt: string): BotOpenOrderStatus[] {
     const mintKey = resource.mint.toBase58();
     const resourceState = ensureResourceState(this.state, mintKey);
-    const quoteSymbol = getQuoteSymbolForMint(getQuoteMintForResource(resource));
+    // Structure entries persisted before currency tracking belong to the old ATLAS market.
+    const defaultCurrency = STRUCTURE_MINTS.has(mintKey) ? 'ATLAS' : getQuoteSymbolForMint(getQuoteMintForResource(resource));
     const orders: BotOpenOrderStatus[] = [];
 
     for (const side of ['buy', 'sell'] as AssetRuleSide[]) {
@@ -3359,7 +3363,7 @@ export class GmMarketBot {
           remaining: order.remaining,
           partiallyFilled: order.remaining < quantity,
           updatedAt: order.updatedAt ?? updatedAt,
-          currency: quoteSymbol,
+          currency: order.currency ?? defaultCurrency,
         });
       }
     }

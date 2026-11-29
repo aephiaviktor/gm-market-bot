@@ -11,7 +11,7 @@ const {
   calculateTargetSellPrice,
   parseAssetRules,
 } = require('../dist/bot');
-const { GM_MARKET_ASSET_REGISTRY } = require('../dist/asset-registry');
+const { GM_MARKET_ASSET_REGISTRY, pauseLegacyStructureRules } = require('../dist/asset-registry');
 
 const IRON_ORE = 'Iron Ore:FeorejFjRRAfusN9Fg3WjEZ1dRCf74o6xwT5vDt3R34J';
 const CLAIM_STAKE = 'Claim Stake Tier 2:2piSPCxbuibsraBnnK4M5rGeHSraNe2oiD8hDw42bPKq';
@@ -54,14 +54,14 @@ test('strategy rows expand into bounded buy and sell rules', () => {
   ]);
 });
 
-test('structure rules explicitly opt into the ATLAS market', async (t) => {
+test('structure rules explicitly opt into the USDC market', async (t) => {
   const config = buildBotConfig({ ...OPERATOR_CONFIG, assetRules: [{
     asset: CLAIM_STAKE,
     group: 'structures',
     minQuantity: '1',
     maxQuantity: '2',
-    maxBuyPrice: '1200',
-    minSellPrice: '1400',
+    maxBuyPrice: '1.2',
+    minSellPrice: '1.4',
   }] });
   const bot = new GmMarketBot(config, silentLogger);
   t.after(() => bot.stop());
@@ -77,7 +77,7 @@ test('structure rules explicitly opt into the ATLAS market', async (t) => {
   assert.deepEqual(config.assetRules.map((rule) => rule.group), ['structures', 'structures']);
   await bot.runCycle();
   const [, mint] = CLAIM_STAKE.split(':');
-  assert.deepEqual(captured, [['sell', mint, ATLAS], ['buy', mint, ATLAS]]);
+  assert.deepEqual(captured, [['sell', mint, USDC], ['buy', mint, USDC]]);
 
   const legacyBot = new GmMarketBot(buildBotConfig(OPERATOR_CONFIG), silentLogger);
   t.after(() => legacyBot.stop());
@@ -89,13 +89,13 @@ test('structure rules explicitly opt into the ATLAS market', async (t) => {
   assert.deepEqual(legacyMints, GM_MARKET_ASSET_REGISTRY.filter((entry) => entry.group !== 'structures').map((entry) => entry.mint));
 });
 
-test('structure-rule cancellation skips USDC orders on the same mint', async (t) => {
+test('structure-rule cancellation skips ATLAS orders on the same mint', async (t) => {
   const bot = new GmMarketBot(buildBotConfig(OPERATOR_CONFIG), silentLogger);
   t.after(() => bot.stop());
   const atlasOrder = { id: 'atlas-order', orderType: OrderSide.Sell, currencyMint: ATLAS, uiPrice: 1400 };
   const usdcOrder = { id: 'usdc-order', orderType: OrderSide.Sell, currencyMint: USDC, uiPrice: 1 };
   const cancelled = [];
-  bot.gm.getOpenOrdersForPlayerAndAsset = async () => cancelled.length ? [usdcOrder] : [usdcOrder, atlasOrder];
+  bot.gm.getOpenOrdersForPlayerAndAsset = async () => cancelled.length ? [atlasOrder] : [usdcOrder, atlasOrder];
   bot.cancelOrder = async (order) => {
     cancelled.push(order.id);
     return 'test-signature';
@@ -105,7 +105,35 @@ test('structure-rule cancellation skips USDC orders on the same mint', async (t)
 
   const result = await bot.cancelActiveOrderForRule(CLAIM_STAKE, 'sell');
   assert.equal(result.status, 'cancelled');
-  assert.deepEqual(cancelled, ['atlas-order']);
+  assert.deepEqual(cancelled, ['usdc-order']);
+});
+
+test('saved ATLAS structure limits stay paused until reviewed in USDC', () => {
+  const oldRules = [
+    { asset: CLAIM_STAKE, group: 'structures', minQuantity: '1', maxQuantity: '2', maxBuyPrice: '1200' },
+    { asset: CLAIM_STAKE, side: 'sell', quantity: '1', price: '1400', refill: true },
+    { asset: IRON_ORE, group: 'raw', minQuantity: '10', minSellPrice: '0.1', enabled: true },
+  ];
+  const saved = { ASSET_RULE_ROWS: oldRules };
+
+  const paused = pauseLegacyStructureRules(saved);
+  assert.deepEqual(paused.ASSET_RULE_ROWS, [
+    { ...oldRules[0], enabled: false },
+    { ...oldRules[1], enabled: false },
+    oldRules[2],
+  ]);
+  const config = buildBotConfig({ ...OPERATOR_CONFIG, assetRules: paused.ASSET_RULE_ROWS });
+  assert.deepEqual(config.assetRules.map((rule) => rule.enabled), [false, false, true]);
+  assert.equal(saved.ASSET_RULE_ROWS[0].enabled, undefined);
+
+  const reviewed = {
+    STRUCTURE_PRICE_CURRENCY: 'USDC',
+    ASSET_RULE_ROWS: [{ ...oldRules[0], maxBuyPrice: '1.20', enabled: true }],
+  };
+  assert.equal(pauseLegacyStructureRules(reviewed), reviewed);
+  const reviewedConfig = buildBotConfig({ ...OPERATOR_CONFIG, assetRules: reviewed.ASSET_RULE_ROWS });
+  assert.equal(reviewedConfig.assetRules[0].enabled, true);
+  assert.equal(reviewedConfig.assetRules[0].price, 1.2);
 });
 
 test('invalid strategy boundaries fail closed', () => {

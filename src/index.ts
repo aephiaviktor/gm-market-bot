@@ -2,7 +2,7 @@ import { readFile } from 'fs/promises';
 import { join } from 'path';
 import { homedir } from 'os';
 import { buildBotConfig, GmMarketBot, BotInputConfig } from './bot';
-import { formatAssetRegistryResourceList, loadAssetRegistryForAephiaKey } from './asset-registry';
+import { formatAssetRegistryResourceList, loadAssetRegistryForAephiaKey, pauseLegacyStructureRules } from './asset-registry';
 
 
 const AEPHIA_TOKEN_VALIDATE_URL = 'https://api.aephia.com/token/validate';
@@ -48,7 +48,11 @@ async function loadGlobalSettings(): Promise<Record<string, unknown>> {
 }
 
 async function main() {
-  const settings = await loadGlobalSettings();
+  const savedSettings = await loadGlobalSettings();
+  const settings = pauseLegacyStructureRules(savedSettings);
+  if (settings !== savedSettings) {
+    console.warn('Saved Structure rules are paused. Review their prices in USDC before setting STRUCTURE_PRICE_CURRENCY to USDC in settings.json.');
+  }
   await validateAephiaApiKeyOrThrow(settings);
   const assetRegistry = await loadAssetRegistryForAephiaKey(getAephiaApiKey(settings));
   const config = buildBotConfig({

@@ -485,8 +485,9 @@ function createAssetRuleRowElement(index) {
 
 function renderAssetRuleRows() {
   syncRowsWithResources();
-  const isShipMarket = activeAssetRuleGroup === 'ships' || activeAssetRuleGroup === 'ship-parts';
-  const priceUnit = isShipMarket ? 'USDC' : 'ATLAS';
+  const usesUsdc = activeAssetRuleGroup === 'ships' || activeAssetRuleGroup === 'ship-parts' ||
+    activeAssetRuleGroup === 'structures';
+  const priceUnit = usesUsdc ? 'USDC' : 'ATLAS';
   for (const label of rulePriceUnitLabels) {
     label.textContent = priceUnit;
   }

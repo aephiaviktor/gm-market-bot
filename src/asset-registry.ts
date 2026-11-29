@@ -6,6 +6,8 @@ export type AssetRegistryEntry = {
 
 export type AssetRegistryGroup = 'raw' | 'components' | 'crew-packs' | 'ships' | 'ship-parts' | 'structures';
 
+export const STRUCTURE_PRICE_CURRENCY = 'USDC';
+
 const SHIP_PART_SUFFIX = ' (ship parts)';
 const CREW_PACK_START_NAME = 'Silver 1 Card Pack';
 const CREW_PACK_END_NAME = 'Platinum 5 Card Pack';
@@ -232,6 +234,26 @@ export const GM_MARKET_ASSET_REGISTRY: AssetRegistryEntry[] = [
   { name: 'Rainbow Phi (ship parts)', mint: 'SPBYj9Ef1q7c4inWJfCUDJJr2KLUgZ4PtB7g46zBYU1' },
   ...STRUCTURE_ASSETS.map((asset) => ({ ...asset, group: 'structures' as const })),
 ];
+
+export const STRUCTURE_MINTS = new Set(STRUCTURE_ASSETS.map((asset) => asset.mint));
+
+export function pauseLegacyStructureRules(settings: Record<string, unknown>): Record<string, unknown> {
+  if (settings.STRUCTURE_PRICE_CURRENCY === STRUCTURE_PRICE_CURRENCY || !Array.isArray(settings.ASSET_RULE_ROWS)) {
+    return settings;
+  }
+
+  let changed = false;
+  const rows = settings.ASSET_RULE_ROWS.map((row) => {
+    const [nameOrMint, mint] = String(row?.asset ?? '').split(':').map((part) => part.trim());
+    if (String(row?.group ?? '').trim() !== 'structures' && !STRUCTURE_MINTS.has(mint ?? nameOrMint)) {
+      return row;
+    }
+
+    changed = true;
+    return { ...row, enabled: false };
+  });
+  return changed ? { ...settings, ASSET_RULE_ROWS: rows } : settings;
+}
 
 export async function loadAssetRegistryForAephiaKey(_apiKey: string): Promise<AssetRegistryEntry[]> {
   // Temporary local fallback until Aephia exposes a server-side GM market asset registry endpoint.
