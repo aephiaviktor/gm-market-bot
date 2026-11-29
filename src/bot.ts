@@ -1184,17 +1184,19 @@ function mergeResources(...groups: ResourceConfig[][]): ResourceConfig[] {
 }
 
 function parseResources(resourceList: string): ResourceConfig[] {
-  const resources = resourceList
+  const entries = resourceList
     .split(/[\n,]+/)
     .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0)
-    .map((entry) => parseResourceEntry(entry, 'RESOURCE_LIST'));
+    .filter((entry) => entry.length > 0);
 
-  if (resources.length === 0) {
+  if (entries.length === 0) {
     throw new Error('RESOURCE_LIST must define at least one resource');
   }
 
-  return resources;
+  // Managed structures become tracked only when an asset rule explicitly selects them.
+  return entries
+    .filter((entry) => entry.split(':')[2]?.trim() !== 'structures')
+    .map((entry) => parseResourceEntry(entry, 'RESOURCE_LIST'));
 }
 
 function decodeSecret(secret: string): Uint8Array {
@@ -1231,6 +1233,10 @@ function getQuoteMintForResource(resource: ResourceConfig): PublicKey {
 function getQuoteMintForRule(rule: AssetRuleConfig, resource?: ResourceConfig): PublicKey {
   if (rule.group === 'ships' || rule.group === 'ship-parts') {
     return QUOTE_USDC_MINT;
+  }
+
+  if (rule.group === 'structures') {
+    return QUOTE_ATLAS_MINT;
   }
 
   return resource ? getQuoteMintForResource(resource) : QUOTE_ATLAS_MINT;
@@ -1798,7 +1804,8 @@ function getResourceLabel(resource: ResourceConfig): string {
 
 function normalizeAssetRuleGroup(value: string | null | undefined, asset: string): AssetRegistryGroup {
   const normalized = String(value ?? '').trim();
-  if (normalized === 'raw' || normalized === 'components' || normalized === 'crew-packs' || normalized === 'ships' || normalized === 'ship-parts') {
+  if (normalized === 'raw' || normalized === 'components' || normalized === 'crew-packs' ||
+      normalized === 'ships' || normalized === 'ship-parts' || normalized === 'structures') {
     return normalized;
   }
 
@@ -2004,6 +2011,10 @@ export class GmMarketBot {
   async cancelActiveOrderForRule(asset: string, side: AssetRuleSide): Promise<CancelOrderResult> {
     const normalizedSide = parseAssetRuleSide(side, 'cancelOrder.side');
     const resource = parseResourceEntry(asset, 'cancelOrder.asset');
+    const mint = resource.mint.toBase58();
+    const isStructure = GM_MARKET_ASSET_REGISTRY.some((entry) => entry.group === 'structures' && entry.mint === mint);
+    const matchesRule = (order: Order) => order.orderType === getSideOrderType(normalizedSide) &&
+      (!isStructure || isOrderForQuoteMint(order, QUOTE_ATLAS_MINT));
     const cancelledIds = new Set<string>();
 
     try {
@@ -2013,7 +2024,7 @@ export class GmMarketBot {
         resource.mint,
         GM_PROGRAM_ID,
       );
-      const myOrders = myOrdersRaw.filter((o) => o.orderType === getSideOrderType(normalizedSide));
+      const myOrders = myOrdersRaw.filter(matchesRule);
       const activeOrder = sortOrdersForSide(normalizedSide, myOrders)[0];
 
       if (!activeOrder) {
@@ -2036,7 +2047,7 @@ export class GmMarketBot {
         resource.mint,
         GM_PROGRAM_ID,
       );
-      const refreshedOrders = refreshedOrdersRaw.filter((o) => o.orderType === getSideOrderType(normalizedSide));
+      const refreshedOrders = refreshedOrdersRaw.filter(matchesRule);
       await this.detectFills(resource, normalizedSide, refreshedOrders, cancelledIds);
 
       this.logger.info(`Cancelled active ${normalizedSide} order for ${resource.name}: ${activeOrder.id}`);
@@ -3106,7 +3117,7 @@ export class GmMarketBot {
 
     const sellRules = rules.filter((item) => item.rule.side === 'sell');
     const buyRules = rules.filter((item) => item.rule.side === 'buy');
-    const quoteMint = group.group === 'ships' || group.group === 'ship-parts' ? QUOTE_USDC_MINT : getQuoteMintForResource(resource);
+    const quoteMint = getQuoteMintForRule(rules[0].rule, resource);
     const outbidOptions =
       group.group === 'ships' || group.group === 'ship-parts'
         ? { outbidPct: SHIP_BUY_OUTBID_PCT }

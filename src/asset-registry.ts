@@ -1,13 +1,67 @@
 export type AssetRegistryEntry = {
   name: string;
   mint: string;
+  group?: AssetRegistryGroup;
 };
 
-export type AssetRegistryGroup = 'raw' | 'components' | 'crew-packs' | 'ships' | 'ship-parts';
+export type AssetRegistryGroup = 'raw' | 'components' | 'crew-packs' | 'ships' | 'ship-parts' | 'structures';
 
 const SHIP_PART_SUFFIX = ' (ship parts)';
 const CREW_PACK_START_NAME = 'Silver 1 Card Pack';
 const CREW_PACK_END_NAME = 'Platinum 5 Card Pack';
+
+// Active Structures from the Star Atlas Galaxy catalog (https://galaxy.staratlas.com/nfts).
+const STRUCTURE_ASSETS = [
+  { name: 'Cargo Storage - Tier 0', mint: 'BwPviMqD4kt1T3QejpGjZcko4qdxyojChztuma1dnmze' },
+  { name: 'Cargo Storage - Tier 1', mint: '5JpZEaou4j9AzG7ysmpMdr3DaAew5oYnyy3EPhKpuEb7' },
+  { name: 'Cargo Storage - Tier 2', mint: 'Fg4fPw5czHhiZuuuBCj72Jko3uQYzyikXbwjnxCvjwTX' },
+  { name: 'Cargo Storage - Tier 3', mint: '9efb8dVqe2oGyW6SA4RSbWenQfY3R64hpMVazxiDjG1Q' },
+  { name: 'Cargo Storage - Tier 4', mint: '4bVf18wH81AB7MSZjejP2yUWRGsUhLq7auCZ4TacKqdr' },
+  { name: 'Cargo Storage - Tier 5', mint: 'FQ8uvjBHiNgMVDkGVf9uUD8nJ6th7HGyMB1kmytWgrVw' },
+  { name: 'CARY Cultivation Facility Tier 1', mint: 'CULTyJq7cqCyTxcReRffiGgv3XrKJCfBhYVVrkdNVgSV' },
+  { name: 'CARY Cultivation Facility Tier 2', mint: 'CULTcnNjVLhXDWk62HGXbLb33nDnAZAGmuBCWNBb44bd' },
+  { name: 'CARY Cultivation Facility Tier 3', mint: 'CULTZhk3zbf2dgbEJfoPKJ9LdjzazK4AHTX3w7Bkm9nD' },
+  { name: 'CARY Cultivation Facility Tier 4', mint: 'CULTqgwU64SUKC9Q6kC17LLiJgAY9qyv1qKSdUnWXe41' },
+  { name: 'CARY Cultivation Facility Tier 5', mint: 'CULTjNLRFjYV5nSHQsy2dyDKNyJN2Y5vsYW8R2C1q8XE' },
+  { name: 'Claim Stake Tier 1', mint: 'HzUBawF9xxTy4mTuvSkk1a4voJcm65tSHZz6voCDUB33' },
+  { name: 'Claim Stake Tier 2', mint: '2piSPCxbuibsraBnnK4M5rGeHSraNe2oiD8hDw42bPKq' },
+  { name: 'Claim Stake Tier 3', mint: 'C2uF4fECabWryVCV1bDuxP7jMspbf2gei3YAP2UBn292' },
+  { name: 'Claim Stake Tier 4', mint: 'EBEJj1LKuo1k1J2ZvNJxsXATdGYnfaLWzqxck5p4PXSz' },
+  { name: 'Claim Stake Tier 5', mint: '3aTW9zvPz5f7vt2Mfnr5zWA2RcgNTtDSSrBwaxyZ6t7d' },
+  { name: 'Crafting Station - Medium', mint: '5uZ7ocqvT17Tscjk3RahMSrBdBKKGfNHctWVtcrXKFiP' },
+  { name: 'Crafting Station - Small', mint: '8FtzpzXPmZPkDUStVGUgns3dUKQSSR9mE6oyZsLEcEHo' },
+  { name: 'Crafting Station - XS', mint: '9gABbLVat8Mb7SCULPURjzKEFvC27yUKTttY5GXsRyWW' },
+  { name: 'Crafting Station - XXS', mint: 'Ur4RCegwEfvVHE1FLqNa4oHG7pAF48cXED9yxvbnMzM' },
+  { name: 'Escape Velocity Exterior Paint', mint: 'BaYBQcSVkU8utoK9CFwVBQV9uWEZi64Vd8pfyPKRdVE3' },
+  { name: 'Exterior Paint (GAO Land Phase 1)', mint: '544Lg3y7XWxxAUyg8CT2fWrGknUtz155UTvSVTUoMS1L' },
+  { name: 'Interior Paint (GAO Land Phase 1)', mint: '5gA8DzpsZyKXKeBeLP95pM1nhRyQ5UJ8oS56sjBqMX9C' },
+  { name: 'Landing Pad - Medium', mint: '3KCNsmz7MBa2LTML6exEpvSoBoaUfRaydmJuBg2iwhXJ' },
+  { name: 'Landing Pad - Small', mint: 'DCD39GG1t6da1sSnDMNLkbayHun62ZpyiNaQBybhP4Zg' },
+  { name: 'Landing Pad - XS', mint: 'DgGjoBST6m6mJx3w2Tq3sFa11aJYM5smuzsxJcg1VPD5' },
+  { name: 'Landing Pad - XXS', mint: '6EqU4NfBZQHzt9GdyrkdKXqVUeGce3WHCCtQF1ZsgWxZ' },
+  { name: 'Mining Drill', mint: 'AuxCj2T4Mdb6h5i1pZd2yDJy5pdiEpZCPtTHAR1DqKdT' },
+  { name: 'MUD CSS Base Tier', mint: 'GzhGEoio3w5hwxF61e5XtrzjTAm4AzVPRAgMKSfrAWZq' },
+  { name: 'MUD CSS Tier 1', mint: 'G92TTgTMc2aV8ApBfnvByM7ov7J3cGbNBziNPdunxPHG' },
+  { name: 'MUD CSS Tier 2', mint: 'HbZFd8KQ8HrCERD4boPUGvSqo24ELmRaBnCMyy2H1dm7' },
+  { name: 'MUD CSS Tier 3', mint: '3QQy45dYZjkc15Po2zZPzaEXkg8FRGJtqt194ADUurbC' },
+  { name: 'MUD CSS Tier 4', mint: '7FuCkwhNwhZZ6pDcuZWwp1zSzUyiWgrzJmYiVEquxg9P' },
+  { name: 'MUD CSS Tier 5', mint: 'GpmqxwTEdUnqH5bGPYbwHfKa9FSvKfyTuRaPNzkp941W' },
+  { name: 'ONI CSS Base Tier', mint: '3o9DFxdaHBAz3YSoRtTvACyCUiRo1CbDD33ajmGecgmi' },
+  { name: 'ONI CSS Tier 1', mint: 'BzbLMbd7ruoUN9gS9sBADfpo6NxAd3QoN9peeSw1S5RE' },
+  { name: 'ONI CSS Tier 2', mint: 'AefmRKkHp35ydMfQADVVKNL8hRjmgYTGAgDfJxB89ygb' },
+  { name: 'ONI CSS Tier 3', mint: '3GbWjXUQYWJDuap1cvVX26YLrMcQNu8S4HX4HCSPDvHq' },
+  { name: 'ONI CSS Tier 4', mint: 'Fa6dpoarSvrKguxXfQ9nPbpF8q1HuVzuWjtarCedKEF8' },
+  { name: 'ONI CSS Tier 5', mint: 'E5k4YTobbsr3hwbSJF1j4VUoaSY4XvKkRqP1dQmr4wjy' },
+  { name: 'Pet House (GAO Land Phase 1)', mint: 'x7pYPzCg3cpykQJZCZfw88QNHT4VAkTrho9FHkR8MfM' },
+  { name: 'Power Plant', mint: '9d6JQSWrXVEjxBNrej7efCUdc7ZCRpaHsdN2CH6sEawn' },
+  { name: 'Space Station', mint: '5LiAUHfvRpkvrNTZe5CNgoQpdn4VFM5KfX5jDJKAjTSS' },
+  { name: 'Ustur CSS Base Tier', mint: 'ECRmDrmjcGJZfuibjyYanCK3Fwmi3uSy9Vd1iKLeG2Wx' },
+  { name: 'Ustur CSS Tier 1', mint: 'J7A3piAwSrhLAocV2FSzxrzR2aA6x1ExQNmUsrvsBrfy' },
+  { name: 'Ustur CSS Tier 2', mint: 'FSxgohUdATtaZhmsChMFPvJ8CPfMC6kUf1sqBJiEg7zt' },
+  { name: 'Ustur CSS Tier 3', mint: 'FZrrzg1PLBycs8DThiRXihr8mNmMwykn8Uxcnp6r8QT1' },
+  { name: 'Ustur CSS Tier 4', mint: '2qvH481jMjyWW78jR2hn6cUhBzQUYgFGKUmVCoevT8XY' },
+  { name: 'Ustur CSS Tier 5', mint: 'BcmqHr9sfwVA5Aa9Dd9CUi8pHcAmTHitysk74c8Lf6CN' },
+];
 
 export const GM_MARKET_ASSET_REGISTRY: AssetRegistryEntry[] = [
   { name: 'Arco', mint: 'ARCoQ9dndpg6wE2rRexzfwgJR3NoWWhpcww3xQcQLukg' },
@@ -175,7 +229,9 @@ export const GM_MARKET_ASSET_REGISTRY: AssetRegistryEntry[] = [
   { name: 'Busan The Last Stand mk. VIII (ship parts)', mint: 'SPaAfAJk3RWu5x81VT2Spf4FGwXsLvNBeirMKXYhWVT' },
   { name: 'Fimbul ECOS Superphoenix (ship parts)', mint: 'SPrYTd7sBCmPhNNfyoMMPZxthxHiDtTo1ffbijobouf' },
   { name: 'Pearce T1 (ship parts)', mint: 'SPLwp5EsvGcH4uM2SbvMDTTXbe92LFVWrHwoUTXoxdP' },
-  { name: 'Rainbow Phi (ship parts)', mint: 'SPBYj9Ef1q7c4inWJfCUDJJr2KLUgZ4PtB7g46zBYU1' }];
+  { name: 'Rainbow Phi (ship parts)', mint: 'SPBYj9Ef1q7c4inWJfCUDJJr2KLUgZ4PtB7g46zBYU1' },
+  ...STRUCTURE_ASSETS.map((asset) => ({ ...asset, group: 'structures' as const })),
+];
 
 export async function loadAssetRegistryForAephiaKey(_apiKey: string): Promise<AssetRegistryEntry[]> {
   // Temporary local fallback until Aephia exposes a server-side GM market asset registry endpoint.
@@ -184,10 +240,16 @@ export async function loadAssetRegistryForAephiaKey(_apiKey: string): Promise<As
 }
 
 export function formatAssetRegistryResourceList(registry: AssetRegistryEntry[] = GM_MARKET_ASSET_REGISTRY): string {
-  return registry.map((entry) => `${entry.name}:${entry.mint}`).join('\n');
+  return registry
+    .map(({ name, mint, group }) => group ? `${name}:${mint}:${group}` : `${name}:${mint}`)
+    .join('\n');
 }
 
 function getRegistryRangeByGroup(group: AssetRegistryGroup, registry: AssetRegistryEntry[] = GM_MARKET_ASSET_REGISTRY): AssetRegistryEntry[] {
+  if (group === 'structures') {
+    return registry.filter((entry) => entry.group === group);
+  }
+
   if (group === 'ships') {
     const startIndex = registry.findIndex((entry) => entry.name === 'Busan Pulse');
     const endIndex = registry.findIndex((entry) => entry.name === 'Rainbow Phi');
