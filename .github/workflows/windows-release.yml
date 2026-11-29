@@ -1,19 +1,22 @@
 name: Build Windows release
 
-on:
-  workflow_dispatch:
-  push:
-    tags:
-      - 'v*'
+on: workflow_dispatch
 
 permissions:
   contents: write
 
 jobs:
   windows-release:
+    if: github.repository == 'aephiaviktor/gm-market-bot' && github.ref_name == 'release-v0.3.59'
     runs-on: windows-latest
+    env:
+      RELEASE_COMMIT: 9cf8115ef56395b740551fe41f9ed7e92e4f6a49
+      RELEASE_TAG: v0.3.59
+      RELEASE_TITLE: Add Structures tab with ATLAS pricing (GM Market Bot 0.3.59)
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 9cf8115ef56395b740551fe41f9ed7e92e4f6a49
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -25,56 +28,61 @@ jobs:
         run: ./test/windows-supervisor-handshake.ps1
       - name: Build Windows package without publishing
         run: npm run dist:win
-      - name: Create deterministic draft Release
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - name: Verify Windows installer and updater metadata
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $version = node -p "require('./package.json').version"
-          $tag = "v$version"
-          if ($env:GITHUB_REF_NAME -ne $tag) {
-            throw "Tag $($env:GITHUB_REF_NAME) does not match package version $version."
+          if ($LASTEXITCODE -ne 0 -or "v$version" -cne $env:RELEASE_TAG) { throw "Unexpected package version." }
+          $setupName = "GM-Market-Bot-Setup-$version.exe"
+          Move-Item "release/GM Market Bot Setup $version.exe" "release/$setupName"
+          Move-Item "release/GM Market Bot Setup $version.exe.blockmap" "release/$setupName.blockmap"
+          $manifest = Get-Content -Raw release/latest.yml
+          $sha512 = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash "release/$setupName" -Algorithm SHA512).Hash))
+          $versionPattern = [regex]::Escape($version)
+          $namePattern = [regex]::Escape($setupName)
+          $hashPattern = [regex]::Escape($sha512)
+          if ($manifest -cnotmatch "(?m)^version: $versionPattern\r?$" -or
+              $manifest -cnotmatch "(?m)^path: $namePattern\r?$" -or
+              $manifest -cnotmatch "(?m)^sha512: $hashPattern\r?$") {
+            throw 'Updater manifest does not match the release installer.'
           }
-
-          Move-Item "release/GM Market Bot Setup $version.exe" "release/GM-Market-Bot-Setup-$version.exe"
-          Move-Item "release/GM Market Bot Setup $version.exe.blockmap" "release/GM-Market-Bot-Setup-$version.exe.blockmap"
-
-          $assets = @(
-            "release/GM-Market-Bot-Setup-$version.exe",
-            "release/GM-Market-Bot-Setup-$version.exe.blockmap",
-            "release/latest.yml"
-          )
-          foreach ($asset in $assets) {
-            if (-not (Test-Path $asset -PathType Leaf)) {
-              throw "Required Release asset is missing: $asset"
-            }
-          }
-
-          $existingRelease = gh release view $tag --json isDraft 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            if (-not (($existingRelease | ConvertFrom-Json).isDraft)) {
-              throw "Release $tag is already published; refusing to replace its assets."
-            }
-          } else {
-            gh release create $tag --draft --verify-tag --title $version --notes-from-tag
-            if ($LASTEXITCODE -ne 0) { throw "Could not create draft Release $tag." }
-          }
-
-          gh release upload $tag @assets --clobber
-          if ($LASTEXITCODE -ne 0) { throw "Could not upload the complete asset set for $tag." }
-
-          $uploadedNames = @((gh release view $tag --json assets | ConvertFrom-Json).assets.name)
-          foreach ($asset in $assets) {
-            $name = Split-Path $asset -Leaf
-            if ($name -notin $uploadedNames) {
-              throw "Draft Release $tag is missing uploaded asset $name."
-            }
-          }
+          if ((Get-Item "release/$setupName.blockmap").Length -le 0) { throw "The installer blockmap is empty." }
       - uses: actions/upload-artifact@v4
         with:
-          name: gm-market-bot-windows-${{ github.ref_name }}
+          name: gm-market-bot-windows-v0.3.59
           path: |
             release/*.exe
             release/*.yml
             release/*.blockmap
+      - name: Tag the tested commit and publish the complete release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:RELEASE_TAG
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:RELEASE_COMMIT) { throw "Unexpected build commit." }
+          $main = gh api "repos/$repo/git/ref/heads/main" --jq .object.sha
+          if ($LASTEXITCODE -ne 0 -or $main -cne $commit) { throw "Main moved before publication." }
+          $newTag = gh api --method POST "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$commit" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $newTag.object.sha -cne $commit) { throw "Could not create the release tag." }
+          $assets = @('release/GM-Market-Bot-Setup-0.3.59.exe', 'release/GM-Market-Bot-Setup-0.3.59.exe.blockmap', 'release/latest.yml')
+          gh release create $tag @assets --repo $repo --draft --verify-tag --title $env:RELEASE_TITLE --notes 'Adds 49 Star Atlas structures after Ship Parts. Structures buy and sell limits use ATLAS and require an explicit rule for each asset.'
+          if ($LASTEXITCODE -ne 0) { throw "Could not create the complete release draft." }
+          $releases = gh api "repos/$repo/releases" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "Could not inspect the release draft." }
+          $draft = $releases | Where-Object { $_.tag_name -ceq $tag }
+          if ($null -eq $draft -or -not $draft.draft -or $draft.assets.Count -ne $assets.Count) {
+            throw 'Expected exactly three assets on the release draft.'
+          }
+          foreach ($asset in $assets) {
+            $file = Get-Item $asset
+            $digest = 'sha256:' + (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            $uploaded = $draft.assets | Where-Object { $_.name -ceq $file.Name }
+            if ($null -eq $uploaded -or $uploaded.state -cne 'uploaded' -or $uploaded.size -ne $file.Length -or $uploaded.digest -cne $digest) {
+              throw "GitHub asset does not match $($file.Name)."
+            }
+          }
+          gh release edit $tag --repo $repo --draft=false --latest --verify-tag
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish the checked release draft." }
