@@ -1,3 +1,4 @@
+import { assetRun, CacheTrace, confirmedAction, observeRpc, trace } from './rpc-usage';
 import { Buffer } from 'buffer';
 import { Connection, Keypair, PublicKey, Transaction } from '@solana/web3.js';
 import { GmClientService, Order, OrderSide } from '@staratlas/factory';
@@ -58,7 +59,7 @@ const CLEAR_CONNECTION_LOOKUP_CACHE = Symbol('clearConnectionLookupCache');
 const CLOSE_SHARED_LIMITER_METRICS = Symbol('closeSharedLimiterMetrics');
 
 type CachedRpcConnection = Connection & {
-  [CLEAR_CONNECTION_LOOKUP_CACHE]?: () => void;
+  [CLEAR_CONNECTION_LOOKUP_CACHE]?: (reason: string) => void;
   [CLOSE_SHARED_LIMITER_METRICS]?: (deadlineAtMs: number) => Promise<void>;
 };
 
@@ -289,7 +290,7 @@ export async function callRpcWithRateLimitRetry<T>(
   for (let attempt = 0; ; attempt++) {
     try {
       await limiter.wait(label, bucketName, method);
-      return await invoke();
+      return await (attempt ? trace({ retry: true }, invoke) : invoke());
     } catch (error) {
       const retryDelayMs = retryDelaysMs[attempt];
       if (!isRpcRateLimitError(error) || retryDelayMs === undefined) {
@@ -325,13 +326,16 @@ function createFailoverConnection(
   useSharedLimiter: () => boolean,
 ): Connection {
   const connectionConfig = { commitment: 'confirmed' as const, disableRetryOnRateLimit: true };
-  const primary = new Connection(primaryUrl, connectionConfig);
-  const fallback = fallbackUrl && fallbackUrl !== primaryUrl ? new Connection(fallbackUrl, connectionConfig) : null;
+  const primary = new Connection(primaryUrl, { ...connectionConfig, fetchMiddleware: observeRpc('Primary') });
+  const fallback = fallbackUrl && fallbackUrl !== primaryUrl ? new Connection(fallbackUrl, { ...connectionConfig, fetchMiddleware: observeRpc('Fallback') }) : null;
   const limiter = new RpcRequestRateLimiter(getRequestsPerSecond, logger, useSharedLimiter, 'GM Market Bot');
   const connectionLookupCache = new Map<string, Promise<unknown>>();
   let getSlotCache: { slot: number; commitment: string; cachedAtMs: number } | null = null;
 
-  const clearLookupCache = () => {
+  const metrics = new CacheTrace();
+  const clearLookupCache = (reason = 'Clear') => {
+    for (const key of connectionLookupCache.keys()) metrics.evict('Lookup', key, reason);
+    if (getSlotCache) metrics.evict('Slot', getSlotCache.commitment, reason, getSlotCache.cachedAtMs + GET_SLOT_CACHE_TTL_MS);
     connectionLookupCache.clear();
     getSlotCache = null;
   };
@@ -367,6 +371,7 @@ function createFailoverConnection(
             getSlotCache.commitment === commitment &&
             Date.now() - getSlotCache.cachedAtMs < GET_SLOT_CACHE_TTL_MS
           ) {
+            metrics.hit('Slot');
             return getSlotCache.slot;
           }
         }
@@ -374,10 +379,12 @@ function createFailoverConnection(
         if (cacheKey) {
           const cached = connectionLookupCache.get(cacheKey);
           if (cached) {
+            metrics.hit('Lookup');
             return await cached;
           }
         }
 
+        const dispatch = async () => {
         // Provider-aware dispatch: when the shared limiter is enabled, ask
         // it which provider to use and dispatch to that Connection. On a
         // 429, report it back so the provider goes into cooldown. If the
@@ -479,11 +486,16 @@ function createFailoverConnection(
         if (cacheKey) {
           connectionLookupCache.set(cacheKey, resultPromise);
           resultPromise.catch(() => {
+            if (connectionLookupCache.has(cacheKey)) metrics.evict('Lookup', cacheKey, 'Read failure');
             connectionLookupCache.delete(cacheKey);
           });
         }
 
         return await resultPromise;
+        };
+        if (cacheKey) return metrics.load('Lookup', cacheKey, dispatch);
+        if (method === 'getSlot') return metrics.load('Slot', typeof args[0] === 'string' ? args[0] : 'confirmed', dispatch);
+        return dispatch();
       };
     },
   }) as Connection;
@@ -507,8 +519,8 @@ function getConnectionLookupCacheKey(method: string, args: unknown[]): string | 
   return null;
 }
 
-function clearConnectionLookupCache(connection: Connection) {
-  (connection as CachedRpcConnection)[CLEAR_CONNECTION_LOOKUP_CACHE]?.();
+function clearConnectionLookupCache(connection: Connection, reason: string) {
+  (connection as CachedRpcConnection)[CLEAR_CONNECTION_LOOKUP_CACHE]?.(reason);
 }
 
 export type AssetRuleSide = 'buy' | 'sell';
@@ -1824,6 +1836,14 @@ function normalizeAssetRuleGroup(value: string | null | undefined, asset: string
 }
 
 export class GmMarketBot {
+  private readonly diagnostics = new CacheTrace();
+
+  private recordCacheReset(reason: string) {
+    for (const key of this.passiveOpenOrdersCache.keys()) this.diagnostics.evict('Passive orders', key, reason);
+    for (const key of this.walletBalanceCache.keys()) this.diagnostics.evict('Token balance', key, reason);
+    if (this.solBalanceCache != null) this.diagnostics.evict('SOL', '', reason);
+  }
+
   private legacyResources: ResourceConfig[];
   private trackedResources: ResourceConfig[];
   private resourceListResources: ResourceConfig[];
@@ -1899,19 +1919,24 @@ export class GmMarketBot {
     this.trackedResources = this.config.assetRules.length > 0 ? parseRuleResources(this.config.assetRules) : this.legacyResources;
     this.statusResources = this.config.assetRules.length > 0 ? this.trackedResources : this.resourceListResources;
     this.checkIntervalMs = this.config.checkIntervalMinutes * 60 * 1000;
+    this.recordCacheReset('Apply settings');
+    for (const [key, entry] of this.marketLeaderCache) this.diagnostics.evict('Market leaders', key, 'Apply settings', entry.expiresAt);
     this.passiveOpenOrdersCache.clear();
     this.marketLeaderCache.clear();
     this.walletBalanceCache.clear();
     this.solBalanceCache = null;
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Apply settings');
   }
 
   private invalidateMarketLeaderCacheForMint(mint: string) {
+    const previous = this.marketLeaderCache.get(mint);
+    if (previous) this.diagnostics.evict('Market leaders', mint, 'Order change', previous.expiresAt);
     this.marketLeaderCache.delete(mint);
-    this.statusSnapshotCache = null;
+    this.invalidateStatusSnapshotCache('Order change');
   }
 
-  private invalidateStatusSnapshotCache() {
+  private invalidateStatusSnapshotCache(reason = 'Manual cancel') {
+    if (this.statusSnapshotCache) this.diagnostics.evict('Status', '', reason, this.statusSnapshotCache.expiresAt);
     this.statusSnapshotCache = null;
   }
 
@@ -1924,7 +1949,7 @@ export class GmMarketBot {
     this.state = await this.loadState();
     this.running = true;
     this.startedAt = new Date().toISOString();
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Start');
     await this.appendLog({ event: 'START', message: `Bot started for wallet ${this.wallet.publicKey.toBase58()}` });
 
     this.logger.info(`GM Market Bot v${APP_VERSION} starting (pid ${process.pid}).`);
@@ -1946,7 +1971,7 @@ export class GmMarketBot {
 
   async stop(): Promise<void> {
     this.running = false;
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Stop');
     if (this.loopTimer) {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
@@ -1966,9 +1991,14 @@ export class GmMarketBot {
 
   async getStatusSnapshot(): Promise<BotStatusSnapshot> {
     if (this.statusSnapshotCache && Date.now() < this.statusSnapshotCache.expiresAt) {
+      this.diagnostics.hit('Status');
       return this.statusSnapshotCache.snapshot;
     }
 
+    return this.diagnostics.load('Status', '', () => this.collectStatusSnapshot());
+  }
+
+  private async collectStatusSnapshot(): Promise<BotStatusSnapshot> {
     const wallet = this.wallet.publicKey.toBase58();
     const refreshBalances = !this.running;
 
@@ -2124,12 +2154,12 @@ export class GmMarketBot {
   }
 
   private async saveState() {
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Save state');
     await fs.writeFile(this.stateFilePath, JSON.stringify(this.state, null, 2));
   }
 
   private async appendLog(event: Record<string, unknown>) {
-    this.invalidateStatusSnapshotCache();
+    this.invalidateStatusSnapshotCache('Log event');
     const payload = { timestamp: new Date().toISOString(), ...event };
     await fs.appendFile(this.logFilePath, JSON.stringify(payload) + '\n', 'utf8');
   }
@@ -2160,11 +2190,12 @@ export class GmMarketBot {
 
   private async getSolBalance(options?: { refresh?: boolean }): Promise<number> {
     if (!options?.refresh && this.solBalanceCache != null) {
+      this.diagnostics.hit('SOL');
       return this.solBalanceCache;
     }
 
     try {
-      const solLamports = await this.connection.getBalance(this.wallet.publicKey, 'confirmed');
+      const solLamports = await this.diagnostics.load('SOL', '', () => this.connection.getBalance(this.wallet.publicKey, 'confirmed'), options?.refresh);
       const solBalance = solLamports / 1e9;
       this.solBalanceCache = solBalance;
       return solBalance;
@@ -2181,12 +2212,13 @@ export class GmMarketBot {
   ): Promise<number> {
     const mintKey = mint.toBase58();
     if (!options?.refresh && this.walletBalanceCache.has(mintKey)) {
+      this.diagnostics.hit('Token balance');
       return this.walletBalanceCache.get(mintKey) ?? 0;
     }
 
     const ata = await getAssociatedTokenAddress(mint, this.wallet.publicKey);
     try {
-      const balance = await this.connection.getTokenAccountBalance(ata);
+      const balance = await this.diagnostics.load('Token balance', mintKey, () => this.connection.getTokenAccountBalance(ata), options?.refresh);
       const amount = Number(balance.value.amount ?? '0');
       const decimals = balance.value.decimals ?? 0;
       const normalized = amount / 10 ** decimals;
@@ -2224,7 +2256,7 @@ export class GmMarketBot {
         const signature = await this.connection.sendRawTransaction(transaction.serialize());
         return { signature, blockhash, lastValidBlockHeight };
       } finally {
-        clearConnectionLookupCache(this.connection);
+        clearConnectionLookupCache(this.connection, 'Submission');
         this.nextTransactionSubmitAtMs = Date.now() + 1000 / this.config.rpcTxSendRateLimitPerSecond;
       }
     });
@@ -2255,6 +2287,7 @@ export class GmMarketBot {
     );
     const sig = await this.signAndSend(transaction, signers);
 
+    confirmedAction();
     this.invalidateMarketLeaderCacheForMint(resource.mint.toBase58());
     cancelledIds.add(order.id);
     this.recentlyCancelledOrderIds.add(order.id);
@@ -2304,6 +2337,7 @@ export class GmMarketBot {
 
     const sig = await this.signAndSend(transaction, signers);
 
+    confirmedAction();
     this.invalidateMarketLeaderCacheForMint(resource.mint.toBase58());
 
     await this.appendLog({
@@ -2350,7 +2384,11 @@ export class GmMarketBot {
       GM_PROGRAM_ID,
     );
     const sig = await this.signAndSend(transaction, signers);
+    confirmedAction();
     this.invalidateMarketLeaderCacheForMint(resource.mint.toBase58());
+    for (const key of [resource.mint.toBase58(), quoteMint.toBase58()]) {
+      if (this.walletBalanceCache.has(key)) this.diagnostics.evict('Token balance', key, 'Fill');
+    }
     this.walletBalanceCache.delete(resource.mint.toBase58());
     this.walletBalanceCache.delete(quoteMint.toBase58());
     const fill = classifyImmediateBuyFill(targetQuantity, quantity);
@@ -2374,7 +2412,7 @@ export class GmMarketBot {
 
   private async inspectOrderClosure(orderId: string): Promise<OrderClosureDisposition> {
     const orderAddress = new PublicKey(orderId);
-    clearConnectionLookupCache(this.connection);
+    clearConnectionLookupCache(this.connection, 'Order closure');
     if (await this.connection.getAccountInfo(orderAddress, 'confirmed')) {
       return 'open';
     }
@@ -3096,7 +3134,7 @@ export class GmMarketBot {
     const queued = enqueueKeyedSerializedTask(
       this.assetRuleGroupQueues,
       key,
-      () => this.processAssetRuleGroupUnlocked(group),
+      () => assetRun(group.asset, () => this.processAssetRuleGroupUnlocked(group)),
     );
     return await queued.result;
   }
@@ -3190,7 +3228,8 @@ export class GmMarketBot {
   }
 
   private async runCycle() {
-    clearConnectionLookupCache(this.connection);
+    clearConnectionLookupCache(this.connection, 'Cycle start');
+    this.recordCacheReset('Cycle start');
     this.walletBalanceCache.clear();
     this.solBalanceCache = null;
     this.passiveOpenOrdersCache.clear();
@@ -3270,17 +3309,16 @@ export class GmMarketBot {
           if (!isTracked) {
             const cached = this.passiveOpenOrdersCache.get(mintKey);
             if (cached) {
+              this.diagnostics.hit('Passive orders');
               openOrders = cached.map((order) => ({ ...order }));
             }
           }
 
           if (!openOrders) {
-            const myOrdersRaw = await this.gm.getOpenOrdersForPlayerAndAsset(
-              this.connection,
-              this.wallet.publicKey,
-              resource.mint,
-              GM_PROGRAM_ID,
+            const readOrders = () => this.gm.getOpenOrdersForPlayerAndAsset(
+              this.connection, this.wallet.publicKey, resource.mint, GM_PROGRAM_ID,
             );
+            const myOrdersRaw = await (isTracked ? readOrders() : this.diagnostics.load('Passive orders', mintKey, readOrders));
 
             openOrders = [];
             for (const order of myOrdersRaw) {
@@ -3434,7 +3472,8 @@ export class GmMarketBot {
           let cached = this.marketLeaderCache.get(marketKey);
 
           if (!cached || (!this.running && Date.now() >= cached.expiresAt)) {
-            const marketOrders = await this.gm.getOpenOrdersForAsset(this.connection, new PublicKey(mint), GM_PROGRAM_ID);
+            const marketOrders = await this.diagnostics.load('Market leaders', marketKey, () =>
+              this.gm.getOpenOrdersForAsset(this.connection, new PublicKey(mint), GM_PROGRAM_ID));
             const threshold = thresholds.get(mint) ?? { buy: 1, sell: 1 };
             const buyOrders = marketOrders.filter(
               (order) =>
@@ -3455,6 +3494,8 @@ export class GmMarketBot {
               bestSellPrice: sellOrders.length ? Math.min(...sellOrders.map((order) => order.uiPrice)) : null,
             };
             this.marketLeaderCache.set(marketKey, cached);
+          } else {
+            this.diagnostics.hit('Market leaders');
           }
 
           for (const order of mintOrders) {
@@ -3640,7 +3681,7 @@ export class GmMarketBot {
     this.lastCycleStartedAt = new Date(start).toISOString();
 
     try {
-      await this.runCycle();
+      await trace({ trigger: 'Trading cycle' }, () => this.runCycle());
     } catch (err) {
       this.logger.error('Cycle failed:', err);
       await this.appendLog({ event: 'ERROR', message: (err as Error).message });

@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>GM Market Bot</title>
     <link rel="stylesheet" href="./renderer.css" />
+    <link rel="stylesheet" href="./rpc-usage.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -16,6 +17,7 @@
               <img class="app-header-logo" src="./assets/aephia-logo.png" alt="" />
               <h1>GM Market Bot</h1>
             </div>
+            <button type="button" id="rpc-open">RPC Usage</button>
             <span class="running-pill stopped" id="running-pill">Stopped</span>
           </div>
 
@@ -276,6 +278,16 @@
       </section>
     </div>
 
+    <dialog id="rpc-dialog" aria-labelledby="rpc-title">
+      <header>
+        <h2 id="rpc-title">RPC Usage</h2>
+        <label>UTC day <select id="rpc-day"></select></label>
+        <button type="button" id="rpc-refresh">Refresh</button>
+        <button type="button" id="rpc-close">Close</button>
+      </header>
+      <div id="rpc-body"></div>
+    </dialog>
+    <script src="./rpc-usage.js"></script>
     <script src="./renderer.js"></script>
   </body>
 </html>

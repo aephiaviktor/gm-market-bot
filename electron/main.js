@@ -43,6 +43,7 @@ const { resolvePaths } = require('rpc_limiter');
 const { readState: readRpcLimiterState, writeStateSync: writeRpcLimiterStateSync, bumpRevision: bumpRpcLimiterRevision } = require('rpc_limiter/dist/state');
 const { applyRpcLimiterSettings, resolveLimiterConnectionUrls } = require('./rpc-limiter-settings-policy');
 const { migrateLegacyRuntimeData, resolveRuntimeDataDir } = require('./runtime-data-policy');
+const usage = require('../dist/rpc-usage');
 const { GmMarketBot, buildBotConfig, getEditableConfigFromEnv, EDITABLE_CONFIG_KEYS } = require('../dist/bot');
 const {
   STRUCTURE_PRICE_CURRENCY,
@@ -770,6 +771,7 @@ async function stopBot() {
     return;
   }
   await bot.stop();
+  void usage.flushUsage();
   botRunning = false;
   bot = null;
   broadcast('bot-status', { running: false });
@@ -822,7 +824,7 @@ async function rerunAssetGroups(newConfig, assets) {
   }
 
   if (typeof bot.invalidateStatusSnapshotCache === 'function') {
-    bot.invalidateStatusSnapshotCache();
+    bot.invalidateStatusSnapshotCache('Rerun complete');
   }
 
   return { ok: true, status: 'rerun_triggered', assets: requestedAssets };
@@ -940,7 +942,7 @@ registerTrustedIpcHandler('bot:cancel-order', async (_event, payload) => {
   }
 
   try {
-    return await bot.cancelActiveOrderForRule(asset, side);
+    return await usage.trace({ trigger: 'Manual cancel' }, () => bot.cancelActiveOrderForRule(asset, side));
   } catch (err) {
     logger.error(`Cancel order failed for ${asset} [${side}]:`, err);
     return {
@@ -953,22 +955,26 @@ registerTrustedIpcHandler('bot:cancel-order', async (_event, payload) => {
   }
 });
 
-registerTrustedIpcHandler('bot:rerun-assets', async (_event, assets) => {
+registerTrustedIpcHandler('bot:rerun-assets', async (_event, assets, signals) => {
   if (!bot || !botRunning) {
     return { ok: false, status: 'bot_not_running' };
   }
 
-  const newConfig = await applyRunningSettingsToBot();
-  return rerunAssetGroups(newConfig, validateAssetList(assets));
+  return usage.autoBatch(signals, async () => {
+    const newConfig = await applyRunningSettingsToBot();
+    return rerunAssetGroups(newConfig, validateAssetList(assets));
+  });
 });
 
-registerTrustedIpcHandler('bot:status', async () => {
+registerTrustedIpcHandler('bot:rpc-usage', (_event, day) => usage.readUsage(day));
+
+registerTrustedIpcHandler('bot:status', async (_event, scheduled) => {
   if (!bot) {
     return getEmptyStatusSnapshot();
   }
 
   try {
-    return await bot.getStatusSnapshot();
+    return await usage.trace({ trigger: scheduled === true ? 'Status poll' : 'UI status' }, () => bot.getStatusSnapshot());
   } catch (err) {
     logger.error('Failed to fetch bot status snapshot:', err);
     return getEmptyStatusSnapshot();
@@ -1004,6 +1010,7 @@ app.whenReady().then(async () => {
   const powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension')
   console.log(`[GM] prevent-app-suspension blocker=${powerSaveBlockerId} active=${powerSaveBlocker.isStarted(powerSaveBlockerId)}`)
 
+  usage.startUsage(getRuntimeDataDir());
   installApplicationMenu();
   createWindow();
 
@@ -1026,6 +1033,7 @@ app.on('before-quit', async (event) => {
     try {
       await stopBot();
     } finally {
+      await usage.flushUsage();
       app.exit(0);
     }
   }
