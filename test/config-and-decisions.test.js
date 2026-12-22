@@ -240,11 +240,10 @@ test('one-tick bids, asks and immediate fills respect the quote precision', () =
   }
 });
 
-test('BB and BA refresh on expiry and distinguish a single tick on either market', async (t) => {
+test('Stopped BB and BA refresh on expiry and distinguish a single tick on either market', async (t) => {
   const bot = new GmMarketBot(buildBotConfig(OPERATOR_CONFIG), silentLogger);
   t.after(() => bot.stop());
   const mint = IRON_ORE.split(':')[1];
-  bot.running = true;
   const book = [];
   const rows = [];
   for (const [currency, currencyMint, tick] of [['ATLAS', ATLAS, 1e-8], ['USDC', USDC, 1e-6]]) {
@@ -264,5 +263,50 @@ test('BB and BA refresh on expiry and distinguish a single tick on either market
   assert.deepEqual(rows.map((row) => row.marketLeader), [undefined, undefined, undefined, undefined, 'hb', undefined, 'ba', undefined]);
   bot.invalidateMarketLeaderCacheForMint(mint);
   assert.equal(bot.marketLeaderCache.size, 0);
-  bot.running = false;
+});
+
+test('running BB and BA reuse cycle reads across polls, order changes and failed refreshes', async (t) => {
+  const bot = new GmMarketBot(buildBotConfig(OPERATOR_CONFIG), silentLogger);
+  t.after(() => bot.stop());
+  const resource = bot.trackedResources.find((item) => item.name === 'Iron Ore');
+  const mint = resource.mint.toBase58();
+  bot.running = true;
+  bot.getRelevantBadgeThresholds = () => new Map([[mint, { buy: 10, sell: 10 }]]);
+  const rows = [
+    { mint, side: 'buy', currency: 'ATLAS', price: 1, remaining: 10, marketLeader: 'hb' },
+    { mint, side: 'sell', currency: 'ATLAS', price: 1, remaining: 10 },
+    { mint, side: 'sell', currency: 'USDC', price: 2, remaining: 10 },
+  ];
+  const own = { ...order({ price: 0.8 }), id: 'old', currencyMint: ATLAS, orderType: OrderSide.Sell };
+  const book = [
+    { ...order({ price: 1 + 1e-8 }), id: 'bid', currencyMint: ATLAS, orderType: OrderSide.Buy },
+    { ...order({ price: 1 - 1e-8 }), id: 'ask', currencyMint: ATLAS, orderType: OrderSide.Sell },
+    { ...order({ price: 1, quantity: 9 }), id: 'small', currencyMint: USDC, orderType: OrderSide.Sell },
+    own,
+  ];
+  let reads = 0;
+  let walletReads = 0;
+  bot.gm.getOpenOrdersForAsset = async () => { reads++; return book; };
+  bot.gm.getOpenOrdersForPlayerAndAsset = async () => { walletReads++; return [own]; };
+  const badges = async () => (await bot.annotateMarketLeaders(rows)).map((row) => row.marketLeader);
+  assert.deepEqual(await badges(), [undefined, undefined, undefined]);
+  assert.equal(reads, 0);
+  await bot.readMarketOrderSnapshot(resource);
+  assert.deepEqual(await badges(), [undefined, undefined, 'ba']);
+  book[0].uiPrice = 1;
+  book[1].uiPrice = 1;
+  bot.invalidateMarketLeaderCacheForMint(mint);
+  rows.push({ mint, side: 'sell', currency: 'ATLAS', price: 0.9, remaining: 10 });
+  assert.deepEqual(await badges(), [undefined, undefined, 'ba', 'ba']);
+  rows.pop();
+  bot.invalidateMarketLeaderCacheForMint(mint);
+  assert.deepEqual(await badges(), [undefined, undefined, 'ba']);
+  assert.deepEqual([reads, walletReads], [1, 1]);
+  await bot.readMarketOrderSnapshot(resource);
+  assert.deepEqual(await badges(), ['hb', 'ba', 'ba']);
+  assert.deepEqual([reads, walletReads], [2, 2]);
+  bot.gm.getOpenOrdersForAsset = async () => { reads++; throw new Error('offline'); };
+  await assert.rejects(bot.readMarketOrderSnapshot(resource), /offline/);
+  assert.deepEqual(await badges(), [undefined, undefined, undefined]);
+  assert.equal(reads, 3);
 });

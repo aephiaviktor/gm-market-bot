@@ -1877,6 +1877,8 @@ export class GmMarketBot {
   private lastCycleCompletedAt: string | null = null;
   private lastCycleDurationMs: number | null = null;
   private readonly passiveOpenOrdersCache = new Map<string, BotOpenOrderStatus[]>();
+  // Keep competing orders separate so local placements and cancellations take effect immediately.
+  private readonly cycleCompetitors = new Map<string, Array<Pick<Order, 'id' | 'currencyMint' | 'orderType' | 'uiPrice'> & { remaining: number }>>();
   private readonly marketLeaderCache = new Map<string, { expiresAt: number; bestBuyPrice: number | null; bestSellPrice: number | null }>();
   private readonly walletBalanceCache = new Map<string, number>();
   private solBalanceCache: number | null = null;
@@ -1935,6 +1937,10 @@ export class GmMarketBot {
     for (const [key, entry] of this.marketLeaderCache) this.diagnostics.evict('Market leaders', key, 'Apply settings', entry.expiresAt);
     this.passiveOpenOrdersCache.clear();
     this.marketLeaderCache.clear();
+    const tracked = new Set(this.trackedResources.map((resource) => resource.mint.toBase58()));
+    for (const mint of this.cycleCompetitors.keys()) {
+      if (!tracked.has(mint)) this.cycleCompetitors.delete(mint);
+    }
     this.walletBalanceCache.clear();
     this.solBalanceCache = null;
     this.invalidateStatusSnapshotCache('Apply settings');
@@ -1962,6 +1968,7 @@ export class GmMarketBot {
 
     await this.ensureAnalysisFiles();
     this.state = await this.loadState();
+    this.cycleCompetitors.clear();
     this.running = true;
     this.startedAt = new Date().toISOString();
     this.invalidateStatusSnapshotCache('Start');
@@ -1986,6 +1993,7 @@ export class GmMarketBot {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.cycleCompetitors.clear();
     this.invalidateStatusSnapshotCache('Stop');
     if (this.loopTimer) {
       clearTimeout(this.loopTimer);
@@ -2400,6 +2408,8 @@ export class GmMarketBot {
     );
     const sig = await this.signAndSend(transaction, signers);
     confirmedAction();
+    const filled = this.cycleCompetitors.get(resource.mint.toBase58())?.find((order) => order.id === sellOrder.id);
+    if (filled) filled.remaining = Math.max(0, filled.remaining - quantity);
     this.invalidateMarketLeaderCacheForMint(resource.mint.toBase58());
     for (const key of [resource.mint.toBase58(), quoteMint.toBase58()]) {
       if (this.walletBalanceCache.has(key)) this.diagnostics.evict('Token balance', key, 'Fill');
@@ -2584,12 +2594,29 @@ export class GmMarketBot {
   }
 
   private async readMarketOrderSnapshot(resource: ResourceConfig): Promise<MarketOrderSnapshot> {
-    const [allOrdersRaw, myOrdersRaw] = await Promise.all([
-      this.gm.getOpenOrdersForAsset(this.connection, resource.mint, GM_PROGRAM_ID),
-      this.gm.getOpenOrdersForPlayerAndAsset(this.connection, this.wallet.publicKey, resource.mint, GM_PROGRAM_ID),
-    ]);
-
-    return { allOrdersRaw, myOrdersRaw };
+    const mint = resource.mint.toBase58();
+    try {
+      const [allOrdersRaw, myOrdersRaw] = await Promise.all([
+        this.gm.getOpenOrdersForAsset(this.connection, resource.mint, GM_PROGRAM_ID),
+        this.gm.getOpenOrdersForPlayerAndAsset(this.connection, this.wallet.publicKey, resource.mint, GM_PROGRAM_ID),
+      ]);
+      if (this.running) {
+        const owner = this.wallet.publicKey.toBase58();
+        const ownIds = new Set(myOrdersRaw.map((order) => order.id));
+        this.cycleCompetitors.set(mint, allOrdersRaw
+          .filter((order) => order.owner !== owner && !ownIds.has(order.id))
+          .map((order) => ({
+            id: order.id, currencyMint: order.currencyMint, orderType: order.orderType,
+            uiPrice: order.uiPrice, remaining: getOrderBookQuantity(order),
+          })));
+      }
+      return { allOrdersRaw, myOrdersRaw };
+    } catch (err) {
+      this.cycleCompetitors.delete(mint);
+      throw err;
+    } finally {
+      this.invalidateStatusSnapshotCache('Order book refresh');
+    }
   }
 
   private async processSellRule(
@@ -3487,37 +3514,44 @@ export class GmMarketBot {
         const quoteMint = new PublicKey(quoteMintRaw);
         const currency = getQuoteSymbolForMint(quoteMint);
         try {
-          let cached = this.marketLeaderCache.get(marketKey);
+          for (const order of mintOrders) delete order.marketLeader;
+          let cached = this.running ? undefined : this.marketLeaderCache.get(marketKey);
 
           if (!cached || Date.now() >= cached.expiresAt) {
-            const marketOrders = await this.diagnostics.load('Market leaders', marketKey, () =>
-              this.gm.getOpenOrdersForAsset(this.connection, new PublicKey(mint), GM_PROGRAM_ID));
             const threshold = thresholds.get(mint) ?? { buy: 1, sell: 1 };
-            const buyOrders = marketOrders.filter(
-              (order) =>
-                order.orderType === OrderSide.Buy &&
-                isOrderForQuoteMint(order, quoteMint) &&
-                getOrderBookQuantity(order) >= threshold.buy,
-            );
-            const sellOrders = marketOrders.filter(
-              (order) =>
-                order.orderType === OrderSide.Sell &&
-                isOrderForQuoteMint(order, quoteMint) &&
-                getOrderBookQuantity(order) >= threshold.sell,
-            );
+            const bids: number[] = [];
+            const asks: number[] = [];
+            const consider = (side: OrderSide, price: number, remaining: number) => {
+              if (side === OrderSide.Buy && remaining >= threshold.buy) bids.push(price);
+              if (side === OrderSide.Sell && remaining >= threshold.sell) asks.push(price);
+            };
+
+            if (this.running) {
+              const competitors = this.cycleCompetitors.get(mint);
+              if (!competitors) return; // Wait for a successful cycle, even on a cold start.
+              for (const order of competitors) {
+                if (order.currencyMint === quoteMintRaw) consider(order.orderType, order.uiPrice, order.remaining);
+              }
+              for (const order of mintOrders) consider(getSideOrderType(order.side), order.price, order.remaining);
+            } else {
+              const marketOrders = await this.diagnostics.load('Market leaders', marketKey, () =>
+                this.gm.getOpenOrdersForAsset(this.connection, new PublicKey(mint), GM_PROGRAM_ID));
+              for (const order of marketOrders) {
+                if (isOrderForQuoteMint(order, quoteMint)) consider(order.orderType, order.uiPrice, getOrderBookQuantity(order));
+              }
+            }
 
             cached = {
               expiresAt: Date.now() + MARKET_LEADER_CACHE_TTL_MS,
-              bestBuyPrice: buyOrders.length ? Math.max(...buyOrders.map((order) => order.uiPrice)) : null,
-              bestSellPrice: sellOrders.length ? Math.min(...sellOrders.map((order) => order.uiPrice)) : null,
+              bestBuyPrice: bids.length ? Math.max(...bids) : null,
+              bestSellPrice: asks.length ? Math.min(...asks) : null,
             };
-            this.marketLeaderCache.set(marketKey, cached);
+            if (!this.running) this.marketLeaderCache.set(marketKey, cached);
           } else {
             this.diagnostics.hit('Market leaders');
           }
 
           for (const order of mintOrders) {
-            delete order.marketLeader;
             if (order.side === 'buy' && cached.bestBuyPrice !== null && comparePrices(order.price, cached.bestBuyPrice, currency) === 0) {
               order.marketLeader = 'hb';
             }
