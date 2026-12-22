@@ -198,3 +198,71 @@ test('buy pricing ignores own and undersized orders and never exceeds the config
   assert.equal(target, 0.70000001);
   assert.equal(calculateTargetBuyPrice([order({ price: 2, quantity: 100 })], ownWallet, 0.8, 10, { minPrice: 0.5 }), 0.5);
 });
+
+test('Iron Ore reprices by ATLAS ticks and ignores floating-point noise', async (t) => {
+  const bot = new GmMarketBot(buildBotConfig(OPERATOR_CONFIG), silentLogger);
+  t.after(() => bot.stop());
+  const resource = bot.trackedResources.find((item) => item.name === 'Iron Ore');
+  const sell = (id, price, quantity) => ({
+    ...order({ price, quantity }), id, orderType: OrderSide.Sell, currencyMint: ATLAS,
+  });
+  const mine = sell('mine', 0.00145499, 39648846);
+  mine.owner = bot.wallet.publicKey.toBase58();
+  const book = {
+    allOrdersRaw: [
+      sell('small', 0.0014, 8560), sell('small-2', 0.00145, 149684),
+      sell('competitor', 0.00145498, 341084331), mine,
+    ],
+    myOrdersRaw: [mine],
+  };
+  const actions = [];
+  bot.detectFills = async () => {};
+  bot.getWalletBalanceForMint = async () => 0;
+  bot.cancelOrder = async (active) => actions.push(active.id);
+  bot.placeOrder = async (_asset, side, price) => actions.push([side, price]);
+  bot.syncPostPlacementWalletBalance = async () => 0;
+  const check = () => bot.processSellRule(resource, 1000000, 0.0011, undefined, book);
+  await check();
+  assert.deepEqual(actions, ['mine', ['sell', 0.00145497]]);
+  mine.uiPrice = 0.00145497 + 1e-18;
+  await check();
+  assert.equal(actions.length, 2);
+});
+
+test('one-tick bids, asks and immediate fills respect the quote precision', () => {
+  for (const [currency, tick] of [['ATLAS', 0.00000001], ['USDC', 0.000001]]) {
+    const book = [order({ price: 1 })];
+    assert.equal(calculateTargetBuyPrice(book, 'me', 1 + tick, 1, { currency, minPrice: 0.5 }), 1 + tick);
+    assert.equal(calculateTargetSellPrice(book, 'me', 0.5, 1, { currency }), 1 - tick);
+    assert.equal(findImmediateBuyOrder(book, 'me', 1 - tick, 1, currency), null);
+    assert.equal(findImmediateBuyOrder(book, 'me', 1, 1 - tick, currency), null);
+    assert.equal(findImmediateBuyOrder(book, 'me', 1, 1, currency), book[0]);
+  }
+});
+
+test('BB and BA refresh on expiry and distinguish a single tick on either market', async (t) => {
+  const bot = new GmMarketBot(buildBotConfig(OPERATOR_CONFIG), silentLogger);
+  t.after(() => bot.stop());
+  const mint = IRON_ORE.split(':')[1];
+  bot.running = true;
+  const book = [];
+  const rows = [];
+  for (const [currency, currencyMint, tick] of [['ATLAS', ATLAS, 1e-8], ['USDC', USDC, 1e-6]]) {
+    for (const [side, orderType, direction] of [['buy', OrderSide.Buy, -1], ['sell', OrderSide.Sell, 1]]) {
+      book.push({ ...order({ price: 1, quantity: 10000000 }), currencyMint, orderType });
+      rows.push({ mint, side, currency, price: 1 + Number.EPSILON });
+      rows.push({ mint, side, currency, price: 1 + direction * tick });
+    }
+  }
+  bot.gm.getOpenOrdersForAsset = async () => book;
+  await bot.annotateMarketLeaders(rows);
+  assert.deepEqual(rows.map((row) => row.marketLeader), ['hb', undefined, 'ba', undefined, 'hb', undefined, 'ba', undefined]);
+  for (const entry of bot.marketLeaderCache.values()) entry.expiresAt = 0;
+  book[0].uiPrice += 1e-8;
+  book[1].uiPrice -= 1e-8;
+  await bot.annotateMarketLeaders(rows);
+  assert.deepEqual(rows.map((row) => row.marketLeader), [undefined, undefined, undefined, undefined, 'hb', undefined, 'ba', undefined]);
+  bot.invalidateMarketLeaderCacheForMint(mint);
+  assert.equal(bot.marketLeaderCache.size, 0);
+  bot.running = false;
+});

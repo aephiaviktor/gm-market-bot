@@ -21,9 +21,17 @@ const QUOTE_ATLAS_MINT = new PublicKey('ATLASXmbPQxBUYbxPsV97usA3fPQYEqzQBUHgiFC
 const QUOTE_USDC_MINT = new PublicKey('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
 const DEFAULT_IRON_ORE_MINT = 'FeorejFjRRAfusN9Fg3WjEZ1dRCf74o6xwT5vDt3R34J';
 
-const ORDER_PRICE_EPSILON = 0.0000005;
-const ORDER_PRICE_STEP = 0.000001;
-const ORDER_PRICE_NUDGE = 0.00000001;
+type QuoteCurrency = 'ATLAS' | 'USDC';
+const PRICE_SCALE = { ATLAS: 100_000_000, USDC: 1_000_000 } as const;
+
+function priceTicks(price: number, currency: QuoteCurrency = 'ATLAS'): number {
+  return Math.round(price * PRICE_SCALE[currency]);
+}
+
+function comparePrices(left: number, right: number, currency: QuoteCurrency = 'ATLAS'): number {
+  return priceTicks(left, currency) - priceTicks(right, currency);
+}
+
 const MARKET_LEADER_CACHE_TTL_MS = 300000;
 const STATUS_SNAPSHOT_CACHE_FLOOR_MS = 60000;
 const STATUS_SNAPSHOT_CACHE_CEIL_MS = 300000;
@@ -1306,7 +1314,7 @@ function roundUp(value: number, decimals: number): number {
   return Math.ceil(value * factor) / factor;
 }
 
-type OutbidOptions = { outbidPct?: number; wholeUnit?: boolean };
+type OutbidOptions = { currency?: QuoteCurrency; outbidPct?: number; wholeUnit?: boolean };
 type BuyPriceOptions = OutbidOptions & { minPrice?: number | null };
 type SellPriceOptions = OutbidOptions & { maxPrice?: number | null };
 
@@ -1323,7 +1331,8 @@ function clampPrice(value: number, minPrice?: number | null, maxPrice?: number |
 
 function applyBuyOutbid(basePrice: number, options?: OutbidOptions): number {
   if (!options?.outbidPct) {
-    return basePrice + ORDER_PRICE_NUDGE;
+    const currency = options?.currency ?? 'ATLAS';
+    return (priceTicks(basePrice, currency) + 1) / PRICE_SCALE[currency];
   }
   const withPct = basePrice * (1 + options.outbidPct);
   return options.wholeUnit ? Math.ceil(withPct) : roundUp(withPct, 6);
@@ -1331,7 +1340,8 @@ function applyBuyOutbid(basePrice: number, options?: OutbidOptions): number {
 
 function applySellUndercut(basePrice: number, options?: OutbidOptions): number {
   if (!options?.outbidPct) {
-    return basePrice - ORDER_PRICE_NUDGE;
+    const currency = options?.currency ?? 'ATLAS';
+    return (priceTicks(basePrice, currency) - 1) / PRICE_SCALE[currency];
   }
   const withPct = basePrice * (1 - options.outbidPct);
   if (withPct <= 0) {
@@ -1751,11 +1761,11 @@ export function calculateTargetSellPrice(
   }
 
   const bestSell = externalSellOrders[0];
-  if (bestSell.uiPrice >= minPrice) {
+  if (comparePrices(bestSell.uiPrice, minPrice, options?.currency) >= 0) {
     return clampPrice(Math.max(minPrice, applySellUndercut(bestSell.uiPrice, options)), minPrice, options?.maxPrice);
   }
 
-  const nextHigherSell = externalSellOrders.find((order) => order.uiPrice >= minPrice);
+  const nextHigherSell = externalSellOrders.find((order) => comparePrices(order.uiPrice, minPrice, options?.currency) >= 0);
   return nextHigherSell
     ? clampPrice(Math.max(minPrice, applySellUndercut(nextHigherSell.uiPrice, options)), minPrice, options?.maxPrice)
     : clampPrice(options?.maxPrice ?? minPrice, minPrice, options?.maxPrice ?? minPrice);
@@ -1766,14 +1776,15 @@ export function findImmediateBuyOrder(
   walletOwner: string,
   competitiveBuyPrice: number,
   maxBuyPrice: number,
+  currency: QuoteCurrency = 'ATLAS',
 ): Order | null {
   const bestExecutableSell = allSellOrders
     .filter(
       (order) =>
         order.owner !== walletOwner &&
         getOrderBookQuantity(order) > 0 &&
-        order.uiPrice <= competitiveBuyPrice + ORDER_PRICE_EPSILON &&
-        order.uiPrice <= maxBuyPrice + ORDER_PRICE_EPSILON,
+        comparePrices(order.uiPrice, competitiveBuyPrice, currency) <= 0 &&
+        order.uiPrice <= maxBuyPrice + Number.EPSILON * maxBuyPrice,
     )
     .sort((a, b) => a.uiPrice - b.uiPrice)[0];
 
@@ -1796,18 +1807,19 @@ export function calculateTargetBuyPrice(
   }
 
   const bestBuy = externalBuyOrders[0];
-  if (bestBuy.uiPrice < maxBuyPrice - ORDER_PRICE_EPSILON) {
+  const comparison = comparePrices(bestBuy.uiPrice, maxBuyPrice, options?.currency);
+  if (comparison < 0) {
     return clampPrice(Math.min(maxBuyPrice, applyBuyOutbid(bestBuy.uiPrice, options)), options?.minPrice ?? null, maxBuyPrice);
   }
 
-  if (Math.abs(bestBuy.uiPrice - maxBuyPrice) < ORDER_PRICE_EPSILON) {
-    const nextLowerBuy = externalBuyOrders.find((order) => order.uiPrice < maxBuyPrice - ORDER_PRICE_EPSILON);
+  if (comparison === 0) {
+    const nextLowerBuy = externalBuyOrders.find((order) => comparePrices(order.uiPrice, maxBuyPrice, options?.currency) < 0);
     return nextLowerBuy
       ? clampPrice(Math.min(maxBuyPrice, applyBuyOutbid(nextLowerBuy.uiPrice, options)), options?.minPrice ?? null, maxBuyPrice)
       : clampPrice(maxBuyPrice, options?.minPrice ?? null, maxBuyPrice);
   }
 
-  const nextLowerBuy = externalBuyOrders.find((order) => order.uiPrice <= maxBuyPrice);
+  const nextLowerBuy = externalBuyOrders.find((order) => comparePrices(order.uiPrice, maxBuyPrice, options?.currency) <= 0);
   return nextLowerBuy
     ? clampPrice(Math.min(maxBuyPrice, applyBuyOutbid(nextLowerBuy.uiPrice, options)), options?.minPrice ?? null, maxBuyPrice)
     : clampPrice(options?.minPrice ?? maxBuyPrice, options?.minPrice ?? null, maxBuyPrice);
@@ -1929,9 +1941,12 @@ export class GmMarketBot {
   }
 
   private invalidateMarketLeaderCacheForMint(mint: string) {
-    const previous = this.marketLeaderCache.get(mint);
-    if (previous) this.diagnostics.evict('Market leaders', mint, 'Order change', previous.expiresAt);
-    this.marketLeaderCache.delete(mint);
+    for (const quoteMint of [QUOTE_ATLAS_MINT, QUOTE_USDC_MINT]) {
+      const key = getMarketLeaderCacheKey(mint, quoteMint);
+      const previous = this.marketLeaderCache.get(key);
+      if (previous) this.diagnostics.evict('Market leaders', key, 'Order change', previous.expiresAt);
+      this.marketLeaderCache.delete(key);
+    }
     this.invalidateStatusSnapshotCache('Order change');
   }
 
@@ -2614,7 +2629,8 @@ export class GmMarketBot {
 
     const walletBalance = await this.getWalletBalanceForMint(resource.mint, resource.name);
     const relevantSellQuantity = getRelevantOrderThreshold(minSellQuantity, this.config.relevantSellOrderPct);
-    const targetPrice = this.getTargetSellPrice(allOrders, minPrice, relevantSellQuantity, outbidOptions);
+    const currency = getQuoteSymbolForMint(quoteMint);
+    const targetPrice = this.getTargetSellPrice(allOrders, minPrice, relevantSellQuantity, { ...outbidOptions, currency });
 
     this.logger.info(`${resource.name} balance: ${walletBalance}`);
 
@@ -2663,8 +2679,7 @@ export class GmMarketBot {
       freeWalletQuantity >= remainingSellAllowance;
     const shouldResizeForWallet = addableWalletQuantity >= minSellQuantity || canTopUpToSellLimit;
     const shouldResizeForLimit = typeof limit === 'number' && activeQuantity > limit;
-    const priceDelta = Math.abs(activeOrder.uiPrice - targetPrice);
-    const shouldReplaceForPrice = priceDelta >= ORDER_PRICE_EPSILON;
+    const shouldReplaceForPrice = comparePrices(activeOrder.uiPrice, targetPrice, currency) !== 0;
 
     if (shouldResizeForWallet || shouldResizeForLimit || shouldReplaceForPrice) {
       const nextQuantity = shouldResizeForLimit
@@ -2748,7 +2763,7 @@ export class GmMarketBot {
             allOrders,
             maxBuyPrice,
             relevantBuyQuantity,
-            { ...(outbidOptions ?? {}), minPrice: rule.minPrice },
+            { ...(outbidOptions ?? {}), minPrice: rule.minPrice, currency: quoteSymbol },
           )
         : maxBuyPrice;
     const immediateSellOrder = findImmediateBuyOrder(
@@ -2756,6 +2771,7 @@ export class GmMarketBot {
       this.wallet.publicKey.toBase58(),
       competitiveBuyPrice,
       maxBuyPrice,
+      quoteSymbol,
     );
     const targetPrice = immediateSellOrder?.uiPrice ?? competitiveBuyPrice;
 
@@ -2832,7 +2848,7 @@ export class GmMarketBot {
     }
 
     const activeQuantity = getOrderRemainingQuantity(activeOrder);
-    const priceDelta = Math.abs(activeOrder.uiPrice - targetPrice);
+    const priceDelta = comparePrices(activeOrder.uiPrice, targetPrice, quoteSymbol);
     const quantityChanged = activeQuantity !== targetQuantity;
 
     if (targetQuantity <= 0) {
@@ -2843,7 +2859,7 @@ export class GmMarketBot {
       return;
     }
 
-    if (!quantityChanged && priceDelta < ORDER_PRICE_EPSILON) {
+    if (!quantityChanged && priceDelta === 0) {
       this.logger.info(
         `Buy order ${activeOrder.id} already at target price (${activeOrder.uiPrice}) and quantity (${activeQuantity}). Nothing to do.`,
       );
@@ -2933,7 +2949,7 @@ export class GmMarketBot {
               allOrders,
               maxBuyPrice,
               relevantBuyQuantity,
-              { ...(outbidOptions ?? (isShipMarket ? { outbidPct: SHIP_BUY_OUTBID_PCT } : {})), minPrice: rule.minPrice },
+              { ...(outbidOptions ?? (isShipMarket ? { outbidPct: SHIP_BUY_OUTBID_PCT } : {})), minPrice: rule.minPrice, currency: quoteSymbol },
             )
           : maxBuyPrice;
       const immediateSellOrder = findImmediateBuyOrder(
@@ -2941,6 +2957,7 @@ export class GmMarketBot {
         this.wallet.publicKey.toBase58(),
         competitiveBuyPrice,
         maxBuyPrice,
+        quoteSymbol,
       );
       const targetPrice = immediateSellOrder?.uiPrice ?? competitiveBuyPrice;
 
@@ -2962,8 +2979,8 @@ export class GmMarketBot {
     }
 
     const activeOrders = [...myOrders].sort((a, b) => {
-      const priceCompare = b.uiPrice - a.uiPrice;
-      if (Math.abs(priceCompare) >= ORDER_PRICE_EPSILON) {
+      const priceCompare = comparePrices(b.uiPrice, a.uiPrice, quoteSymbol);
+      if (priceCompare !== 0) {
         return priceCompare;
       }
       return a.id.localeCompare(b.id);
@@ -2979,7 +2996,7 @@ export class GmMarketBot {
 
       const exactMatch = candidates.find(
         (order) =>
-          Math.abs(order.uiPrice - desired.targetPrice) < ORDER_PRICE_EPSILON &&
+          comparePrices(order.uiPrice, desired.targetPrice, quoteSymbol) === 0 &&
           getOrderRemainingQuantity(order) === desired.targetQuantity,
       );
       if (exactMatch) {
@@ -2987,9 +3004,9 @@ export class GmMarketBot {
       }
 
       return candidates.sort((a, b) => {
-        const aPriceDelta = Math.abs(a.uiPrice - desired.targetPrice);
-        const bPriceDelta = Math.abs(b.uiPrice - desired.targetPrice);
-        if (Math.abs(aPriceDelta - bPriceDelta) >= ORDER_PRICE_EPSILON) {
+        const aPriceDelta = Math.abs(comparePrices(a.uiPrice, desired.targetPrice, quoteSymbol));
+        const bPriceDelta = Math.abs(comparePrices(b.uiPrice, desired.targetPrice, quoteSymbol));
+        if (aPriceDelta !== bPriceDelta) {
           return aPriceDelta - bPriceDelta;
         }
         return Math.abs(getOrderRemainingQuantity(a) - desired.targetQuantity) -
@@ -3074,10 +3091,10 @@ export class GmMarketBot {
       );
 
       const activeQuantity = activeOrder ? getOrderRemainingQuantity(activeOrder) : 0;
-      const priceDelta = activeOrder ? Math.abs(activeOrder.uiPrice - desired.targetPrice) : Number.POSITIVE_INFINITY;
+      const priceDelta = activeOrder ? Math.abs(comparePrices(activeOrder.uiPrice, desired.targetPrice, quoteSymbol)) : Number.POSITIVE_INFINITY;
       const quantityChanged = activeQuantity !== desired.targetQuantity;
 
-      if (activeOrder && !quantityChanged && priceDelta < ORDER_PRICE_EPSILON) {
+      if (activeOrder && !quantityChanged && priceDelta === 0) {
         this.logger.info(
           `Buy order ${activeOrder.id} already matches rule ${desired.ruleIndex} at ${activeOrder.uiPrice} and quantity ${activeQuantity}.`,
         );
@@ -3468,10 +3485,11 @@ export class GmMarketBot {
       Array.from(byMarket.entries()).map(async ([marketKey, mintOrders]) => {
         const [mint, quoteMintRaw] = marketKey.split(':');
         const quoteMint = new PublicKey(quoteMintRaw);
+        const currency = getQuoteSymbolForMint(quoteMint);
         try {
           let cached = this.marketLeaderCache.get(marketKey);
 
-          if (!cached || (!this.running && Date.now() >= cached.expiresAt)) {
+          if (!cached || Date.now() >= cached.expiresAt) {
             const marketOrders = await this.diagnostics.load('Market leaders', marketKey, () =>
               this.gm.getOpenOrdersForAsset(this.connection, new PublicKey(mint), GM_PROGRAM_ID));
             const threshold = thresholds.get(mint) ?? { buy: 1, sell: 1 };
@@ -3499,11 +3517,12 @@ export class GmMarketBot {
           }
 
           for (const order of mintOrders) {
-            if (order.side === 'buy' && cached.bestBuyPrice !== null && Math.abs(order.price - cached.bestBuyPrice) < ORDER_PRICE_EPSILON) {
+            delete order.marketLeader;
+            if (order.side === 'buy' && cached.bestBuyPrice !== null && comparePrices(order.price, cached.bestBuyPrice, currency) === 0) {
               order.marketLeader = 'hb';
             }
 
-            if (order.side === 'sell' && cached.bestSellPrice !== null && Math.abs(order.price - cached.bestSellPrice) < ORDER_PRICE_EPSILON) {
+            if (order.side === 'sell' && cached.bestSellPrice !== null && comparePrices(order.price, cached.bestSellPrice, currency) === 0) {
               order.marketLeader = 'ba';
             }
           }
