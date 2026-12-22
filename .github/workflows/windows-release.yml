@@ -1,6 +1,8 @@
 name: Build Windows release
 
-on: workflow_dispatch
+on:
+  push:
+    branches: ['release-v0.3.62']
 
 permissions:
   contents: write
