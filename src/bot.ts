@@ -1,8 +1,9 @@
+import { statusBalanceReader } from './status-balances';
 import { assetRun, CacheTrace, confirmedAction, observeRpc, trace } from './rpc-usage';
 import { Buffer } from 'buffer';
 import { Connection, Keypair, PublicKey, Transaction } from '@solana/web3.js';
 import { GmClientService, Order, OrderSide } from '@staratlas/factory';
-import { getAssociatedTokenAddress } from '@solana/spl-token';
+import { getAssociatedTokenAddress, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { RpcLimiter } from 'rpc_limiter';
 import { createLimiterMetricsShutdown, LIMITER_METRICS_SHUTDOWN_MAX_MS, type LimiterMetricsShutdown } from './limiter-metrics-shutdown';
 import bs58 from 'bs58';
@@ -2026,16 +2027,16 @@ export class GmMarketBot {
     const refreshBalances = !this.running;
 
     const solBalance = await this.getSolBalance({ refresh: refreshBalances });
-    const atlasBalance = await this.getWalletBalanceForMint(QUOTE_ATLAS_MINT, 'ATLAS', { refresh: refreshBalances });
-    const usdcBalance = await this.getWalletBalanceForMint(QUOTE_USDC_MINT, 'USDC', { refresh: refreshBalances });
-
-    const inventory = await Promise.all(
-      this.trackedResources.map(async (resource) => ({
+    const options = { refresh: refreshBalances, statusRead: statusBalanceReader(this.connection, this.wallet.publicKey) };
+    const [atlasBalance, usdcBalance, inventory] = await Promise.all([
+      this.getWalletBalanceForMint(QUOTE_ATLAS_MINT, 'ATLAS', options),
+      this.getWalletBalanceForMint(QUOTE_USDC_MINT, 'USDC', options),
+      Promise.all(this.trackedResources.map(async (resource) => ({
         asset: getResourceLabel(resource),
         mint: resource.mint.toBase58(),
-        balance: await this.getWalletBalanceForMint(resource.mint, resource.name, { refresh: refreshBalances }),
-      })),
-    );
+        balance: await this.getWalletBalanceForMint(resource.mint, resource.name, options),
+      }))),
+    ]);
 
     const openOrders = await this.buildOpenOrdersSnapshot();
     const recentActivity = await this.readRecentActivity(this.startedAt);
@@ -2231,7 +2232,7 @@ export class GmMarketBot {
   private async getWalletBalanceForMint(
     mint: PublicKey,
     resourceName: string,
-    options?: { refresh?: boolean },
+    options?: { refresh?: boolean; statusRead?: ReturnType<typeof statusBalanceReader> },
   ): Promise<number> {
     const mintKey = mint.toBase58();
     if (!options?.refresh && this.walletBalanceCache.has(mintKey)) {
@@ -2241,7 +2242,10 @@ export class GmMarketBot {
 
     const ata = await getAssociatedTokenAddress(mint, this.wallet.publicKey);
     try {
-      const balance = await this.diagnostics.load('Token balance', mintKey, () => this.connection.getTokenAccountBalance(ata), options?.refresh);
+      const balance = await this.diagnostics.load('Token balance', mintKey, () =>
+        options?.statusRead
+          ? options.statusRead(ata, mint, TOKEN_PROGRAM_ID)
+          : this.connection.getTokenAccountBalance(ata), options?.refresh);
       const amount = Number(balance.value.amount ?? '0');
       const decimals = balance.value.decimals ?? 0;
       const normalized = amount / 10 ** decimals;

@@ -42,7 +42,7 @@ export function observeRpc(provider: string): NonNullable<ConnectionConfig['fetc
         add('Trigger', ctx.trigger ?? 'Manual / other', values);
         add('Method', method, values);
         const purpose = /^(sendTransaction|getLatestBlockhash|getSignatureStatuses|getBlockHeight|simulateTransaction)$/.test(method)
-          ? 'Transaction / confirmation' : /Balance|TokenAccountsByOwner/.test(method) ? 'Balances / inventory'
+          ? 'Transaction / confirmation' : /Balance|TokenAccountsByOwner|^getMultipleAccounts$/.test(method) ? 'Balances / inventory'
           : method === 'getProgramAccounts' ? 'Order scans' : method === 'getSlot' ? 'Slot context' : 'Other reads';
         add('Purpose', purpose, values);
         if (ctx.run) {
