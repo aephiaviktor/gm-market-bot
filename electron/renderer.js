@@ -47,6 +47,8 @@ const toggleSensitiveBtn = document.getElementById('toggle-sensitive-btn');
 const sendRpcLimiterBtn = document.getElementById('send-rpc-limiter-btn');
 const rpcLimiterMainUrlEl = document.getElementById('rpc-limiter-main-url');
 const rpcLimiterFallbackUrlEl = document.getElementById('rpc-limiter-fallback-url');
+const rpcLimiterFallback2UrlEl = document.getElementById('rpc-limiter-fallback2-url');
+const rpcRoles = { main: 'Main', fallback: 'Fallback 1', fallback2: 'Fallback 2' };
 const rpcLimiterStatePathEl = document.getElementById('rpc-limiter-state-path');
 const rpcLimiterActiveEl = document.getElementById('rpc-limiter-active');
 const rpcLimiterUpdatedEl = document.getElementById('rpc-limiter-updated');
@@ -227,7 +229,15 @@ function setSensitiveVisible(visible) {
   toggleSensitiveBtn.textContent = visible ? 'Hide RPC URL' : 'Show RPC URL';
 }
 
+let rpcStatusTimer;
 function setActiveTab(tabName) {
+  clearInterval(rpcStatusTimer);
+  if (tabName === 'setup') {
+    const refresh = () => window.botApi.getRpcLimiterStatus().then(renderRpcLimiterStatus)
+      .catch(() => { rpcLimiterActiveEl.textContent = 'Shared status unavailable'; });
+    refresh();
+    rpcStatusTimer = setInterval(refresh, 5000);
+  }
   const nextTab = tabName === 'setup' ? 'setup' : 'asset-rules';
   if (nextTab === 'setup') {
     setSensitiveVisible(false);
@@ -699,6 +709,7 @@ function renderRpcLimiterStatus(status) {
   if (!status) {
     rpcLimiterMainUrlEl.value = '';
     rpcLimiterFallbackUrlEl.value = '';
+    rpcLimiterFallback2UrlEl.value = '';
     rpcLimiterStatePathEl.textContent = '—';
     rpcLimiterActiveEl.textContent = '';
     rpcLimiterUpdatedEl.textContent = '';
@@ -707,20 +718,15 @@ function renderRpcLimiterStatus(status) {
 
   rpcLimiterMainUrlEl.value = status.providers?.main?.url || '';
   rpcLimiterFallbackUrlEl.value = status.providers?.fallback?.url || '';
+  rpcLimiterFallback2UrlEl.value = status.providers?.fallback2?.url || '';
   rpcLimiterStatePathEl.textContent = status.path || '—';
 
-  const activeParts = [];
-  if (status.activeProvider) {
-    activeParts.push(`active: ${status.activeProvider}`);
+  const activeParts = ['Active: ' + (rpcRoles[status.activeProvider] || 'Unavailable')];
+  for (const [role, label] of Object.entries(rpcRoles)) {
+    if (status.providers?.[role]?.cooldown) activeParts.push(label + ' unavailable');
   }
-  if (status.providers?.main?.cooldown) {
-    activeParts.push('main: cooldown');
-  }
-  if (status.providers?.fallback?.cooldown) {
-    activeParts.push('fallback: cooldown');
-  }
-  if (status.providers?.main?.cooldown && status.providers?.fallback?.cooldown) {
-    activeParts.push('⚠ both providers in cooldown');
+  if (status.lastSwitch?.at) {
+    activeParts.push(status.lastSwitch.reason + ' · ' + new Date(status.lastSwitch.at).toLocaleString());
   }
   rpcLimiterActiveEl.textContent = activeParts.join(' · ');
 
@@ -1334,9 +1340,8 @@ sendRpcLimiterBtn.addEventListener('click', async () => {
   sendRpcLimiterBtn.disabled = true;
   try {
     const config = readFormConfig();
-    const providerRole = form.elements.namedItem('RPC_LIMITER_PROVIDER_ROLE')?.checked
-      ? 'fallback'
-      : 'main';
+    const providerRole = form.elements.namedItem('RPC_LIMITER_PROVIDER_ROLE').value;
+    if (!config.RPC_URL && !window.confirm('Clear the shared ' + rpcRoles[providerRole] + ' URL for all apps?')) return;
     const status = await window.botApi.sendSettingsToRpcLimiter({
       rpcUrl: config.RPC_URL,
       rpcRequestsPerSecond: config.RPC_REQUESTS_PER_SECOND,
@@ -1344,7 +1349,7 @@ sendRpcLimiterBtn.addEventListener('click', async () => {
       providerRole,
     });
     renderRpcLimiterStatus(status);
-    const roleLabel = status.operation?.role === 'fallback' ? 'Fallback' : 'Main';
+    const roleLabel = rpcRoles[status.operation?.role];
     const actionLabel = status.operation?.action === 'cleared' ? 'cleared' : 'updated';
     appendLog(`[${new Date().toISOString()}] [INFO] RPC Limiter ${roleLabel} slot ${actionLabel}`);
   } catch (err) {

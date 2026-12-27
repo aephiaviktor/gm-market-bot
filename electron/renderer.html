@@ -113,8 +113,12 @@
                         <input class="sensitive-field" id="rpc-limiter-main-url" type="text" readonly autocomplete="off" />
                       </label>
                       <label>
-                        RPC Limiter Fallback URL
+                        RPC Limiter Fallback 1 URL
                         <input class="sensitive-field" id="rpc-limiter-fallback-url" type="text" readonly autocomplete="off" />
+                      </label>
+                      <label>
+                        RPC Limiter Fallback 2 URL
+                        <input class="sensitive-field" id="rpc-limiter-fallback2-url" type="text" readonly autocomplete="off" />
                       </label>
                       <div class="rpc-limiter-state-row">
                         <span>State: <strong id="rpc-limiter-state-path">—</strong></span>
@@ -128,9 +132,13 @@
                           Replacement RPC URL
                           <input name="RPC_URL" type="password" autocomplete="new-password" />
                         </label>
-                        <label class="checkbox-label config-wide">
-                          <input name="RPC_LIMITER_PROVIDER_ROLE" type="checkbox" value="fallback" />
-                          Send above URL to Fallback slot (unchecked = Main)
+                        <label class="config-wide">
+                          Shared RPC slot
+                          <select name="RPC_LIMITER_PROVIDER_ROLE">
+                            <option value="main">Main</option>
+                            <option value="fallback">Fallback 1</option>
+                            <option value="fallback2">Fallback 2</option>
+                          </select>
                         </label>
                         <label>
                           Requests / sec (Helius free plan is limited to 10 Requests / sec)

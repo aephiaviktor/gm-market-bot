@@ -1,7 +1,7 @@
 'use strict';
 
 function resolveProviderRole(value) {
-  return value === 'fallback' ? 'fallback' : 'main';
+  return value === 'fallback' || value === 'fallback2' ? value : 'main';
 }
 
 function parsePositiveRate(value, fieldName) {
@@ -40,17 +40,13 @@ function ensureProviders(state) {
 }
 
 function resolveLimiterConnectionUrls(providers) {
-  const mainUrl = String(providers?.main?.url ?? '').trim();
-  const fallbackUrl = String(providers?.fallback?.url ?? '').trim();
-  if (!mainUrl && !fallbackUrl) {
+  const urls = ['main', 'fallback', 'fallback2']
+    .map((role) => String(providers?.[role]?.url ?? '').trim()).filter(Boolean);
+  if (!urls.length) {
     throw new Error('Use RPC Limiter is enabled, but no RPC Limiter URLs are configured. Send settings to RPC Limiter first.');
   }
-  return {
-    // GM-specific incident policy: prefer the configured fallback project,
-    // which is currently healthy, and keep main as the single bounded alternate.
-    rpcUrl: fallbackUrl || mainUrl,
-    rpcUrlFallback: mainUrl && fallbackUrl ? mainUrl : '',
-  };
+  // Bootstrap the Connection proxy. Ordered dispatch reads all slots under the limiter lock.
+  return { rpcUrl: urls[0], rpcUrlFallback: urls[1] || '' };
 }
 
 function applyRpcLimiterSettings(state, input) {
@@ -78,7 +74,8 @@ function applyRpcLimiterSettings(state, input) {
     }
     state.enabled = Boolean(
       state.providers.main?.rpcBaseUrl
-      || state.providers.fallback?.rpcBaseUrl,
+      || state.providers.fallback?.rpcBaseUrl
+      || state.providers.fallback2?.rpcBaseUrl,
     );
     return { role, action: 'cleared' };
   }
@@ -90,7 +87,7 @@ function applyRpcLimiterSettings(state, input) {
   // "not known quota-exhausted". If the identity is unchanged (including
   // re-applies from ordinary startup/settings synchronisation), the
   // timestamp is preserved by the spread below.
-  const previous = state.providers[role];
+  const previous = state.providers[role] ?? {};
   const providerIdentityChanged =
     previous.rpcBaseUrl !== parsedUrl.rpcBaseUrl
     || previous.apiKey !== parsedUrl.apiKey;
@@ -100,7 +97,7 @@ function applyRpcLimiterSettings(state, input) {
     ...parsedUrl,
     failures: 0,
     cooldownUntilMs: null,
-    ...(providerIdentityChanged ? { quotaExhaustedUntilMs: null } : {}),
+    ...(providerIdentityChanged ? { quotaExhaustedUntilMs: null, unavailableUntilMs: null } : {}),
   };
   state.buckets = state.buckets && typeof state.buckets === 'object' ? state.buckets : {};
   state.buckets['rpc:shared'] = {

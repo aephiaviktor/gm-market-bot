@@ -522,7 +522,7 @@ function getRpcLimiterStatus() {
   // Migration: pre-multi-provider state files stored rpcBaseUrl / apiKey
   // at the top level. Copy them into state.providers.main in memory so
   // existing configurations keep working without re-sending settings.
-  if (!state.providers || (!state.providers.main?.rpcBaseUrl && !state.providers.fallback?.rpcBaseUrl)) {
+  if (!state.providers || (!state.providers.main?.rpcBaseUrl && !state.providers.fallback?.rpcBaseUrl && !state.providers.fallback2?.rpcBaseUrl)) {
     const legacyBase = String(state.rpcBaseUrl || '').trim();
     if (legacyBase) {
       state.providers = {
@@ -533,37 +533,24 @@ function getRpcLimiterStatus() {
   }
   const now = Date.now();
   const providers = state.providers || { main: {}, fallback: {} };
-  const inCooldown = (p) => Boolean(p?.cooldownUntilMs && p.cooldownUntilMs > now);
-  const available = (p) => Boolean(p?.rpcBaseUrl) && !inCooldown(p);
-
-  const mainAvail = available(providers.main);
-  const fallbackAvail = available(providers.fallback);
-  // Round-robin counter from the limiter would be authoritative, but we don't
-  // pre-compute it here; the UI shows "active" only when the preference is
-  // unambiguous (one available, the other not, or the counter parity matches
-  // the next pick). The bot process itself is provider-aware at call time.
-  let activeProvider = null;
-  if (mainAvail && !fallbackAvail) activeProvider = 'main';
-  else if (!mainAvail && fallbackAvail) activeProvider = 'fallback';
-
+  const { availableRole } = require('rpc_limiter/failover');
+  const describe = (provider = {}) => {
+    const until = Math.max(provider.unavailableUntilMs || 0, provider.cooldownUntilMs || 0, provider.quotaExhaustedUntilMs || 0);
+    return {
+      url: buildProviderUrl(provider), cooldown: until > now,
+      cooldownUntil: until || null, failures: provider.failures || 0,
+    };
+  };
   return {
     path: paths.stateFile,
     enabled: Boolean(state.enabled),
     providers: {
-      main: {
-        url: buildProviderUrl(providers.main),
-        cooldown: inCooldown(providers.main),
-        cooldownUntil: providers.main?.cooldownUntilMs || null,
-        failures: providers.main?.failures || 0,
-      },
-      fallback: {
-        url: buildProviderUrl(providers.fallback),
-        cooldown: inCooldown(providers.fallback),
-        cooldownUntil: providers.fallback?.cooldownUntilMs || null,
-        failures: providers.fallback?.failures || 0,
-      },
+      main: describe(providers.main),
+      fallback: describe(providers.fallback),
+      fallback2: describe(providers.fallback2),
     },
-    activeProvider,
+    activeProvider: availableRole(state, now),
+    lastSwitch: state.orderedRouting || null,
     buckets: state.buckets || {},
     updatedBy: state.updatedBy || '',
     updatedAt: state.updatedAt || '',
