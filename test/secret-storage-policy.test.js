@@ -93,7 +93,12 @@ test('RPC limiter send serializes the role explicitly and does not hydrate its b
   const main = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8');
   const renderer = fs.readFileSync(path.join(__dirname, '..', 'electron', 'renderer.js'), 'utf8');
 
-  assert.match(renderer, /providerRole\s*=.*checked[\s\S]*?\? 'fallback'[\s\S]*?: 'main'/);
+  const html = fs.readFileSync(path.join(__dirname, '..', 'electron', 'renderer.html'), 'utf8');
+  const select = html.match(/<select name="RPC_LIMITER_PROVIDER_ROLE">([\s\S]*?)<\/select>/);
+  assert.ok(select);
+  assert.deepEqual([...select[1].matchAll(/<option value="([^"]+)"/g)].map(match => match[1]),
+    ['main', 'fallback', 'fallback2']);
+  assert.match(renderer, /providerRole\s*=\s*form\.elements\.namedItem\('RPC_LIMITER_PROVIDER_ROLE'\)\.value/);
   assert.match(renderer, /sendSettingsToRpcLimiter\(\{[\s\S]*?rpcUrl:\s*config\.RPC_URL,[\s\S]*?rpcRequestsPerSecond:\s*config\.RPC_REQUESTS_PER_SECOND,[\s\S]*?txRequestsPerSecond:\s*config\.RPC_TX_SEND_RATE_LIMIT_PER_SECOND,[\s\S]*?providerRole,[\s\S]*?\}\)/);
   assert.doesNotMatch(renderer, /sendSettingsToRpcLimiter\(\{ config:/);
   assert.doesNotMatch(main, /sendSettingsToRpcLimiter\(await resolveSubmittedConfig/);
