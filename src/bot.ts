@@ -5,7 +5,7 @@ import { Connection, Keypair, PublicKey, Transaction } from '@solana/web3.js';
 import { GmClientService, Order, OrderSide } from '@staratlas/factory';
 import { getAssociatedTokenAddress, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import { RpcLimiter } from 'rpc_limiter';
-import { dispatch as routeRpc, outageReason, type Route, type Endpoint } from 'rpc_limiter/failover';
+import { checkedFetch, dispatch as routeRpc, outageReason, type Route, type Endpoint } from 'rpc_limiter/failover';
 import { createLimiterMetricsShutdown, LIMITER_METRICS_SHUTDOWN_MAX_MS, type LimiterMetricsShutdown } from './limiter-metrics-shutdown';
 import bs58 from 'bs58';
 import fs from 'fs/promises';
@@ -336,7 +336,7 @@ export function createFailoverConnection(
   getRequestsPerSecond: () => number,
   useSharedLimiter: () => boolean,
 ): Connection {
-  const connectionConfig = { commitment: 'confirmed' as const, disableRetryOnRateLimit: true };
+  const connectionConfig = { commitment: 'confirmed' as const, disableRetryOnRateLimit: true, fetch: checkedFetch };
   const primary = new Connection(primaryUrl, { ...connectionConfig, fetchMiddleware: observeRpc('Primary') });
   const fallback = fallbackUrl && fallbackUrl !== primaryUrl ? new Connection(fallbackUrl, { ...connectionConfig, fetchMiddleware: observeRpc('Fallback') }) : null;
   const limiter = new RpcRequestRateLimiter(getRequestsPerSecond, logger, useSharedLimiter, 'GM Market Bot');
@@ -348,15 +348,6 @@ export function createFailoverConnection(
     const client = new Connection(url, {
       ...connectionConfig,
       fetchMiddleware: observeRpc(role === 'main' ? 'Primary' : 'Fallback'),
-      fetch: async (input, init) => {
-        const deadline = AbortSignal.timeout(30000);
-        try {
-          return await fetch(input, { ...init, signal: deadline });
-        } catch (error) {
-          if (deadline.aborted) throw new Error('RPC request timed out');
-          throw error;
-        }
-      },
     });
     connections.set(role, { url, client });
     return client;

@@ -67,6 +67,7 @@ function applyRpcLimiterSettings(state, input) {
 
   ensureProviders(state);
   if (clearing) {
+    if (state.orderedRouting?.active === role) delete state.orderedRouting;
     state.providers[role] = {};
     if (role === 'main') {
       delete state.rpcBaseUrl;
@@ -92,6 +93,7 @@ function applyRpcLimiterSettings(state, input) {
     previous.rpcBaseUrl !== parsedUrl.rpcBaseUrl
     || previous.apiKey !== parsedUrl.apiKey;
 
+  if (providerIdentityChanged && state.orderedRouting?.active === role) delete state.orderedRouting;
   state.providers[role] = {
     ...previous,
     ...parsedUrl,

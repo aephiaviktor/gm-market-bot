@@ -30,11 +30,14 @@ test('real proxy sends identical signed bytes through both fallbacks and stops o
   writeStateSync(file, state);
   const calls = [];
   let quota = false;
+  let incomplete = false;
   global.fetch = async (input, init) => {
     const { id, params } = JSON.parse(init.body);
     const host = new URL(input).hostname;
     calls.push([host, params[0]]);
     if (quota) return new Response('Too many requests', { status: 429 });
+    if (incomplete && host === 'main.invalid') return Response.json({ jsonrpc: '2.0', id });
+    if (incomplete && host === 'fallback.invalid') throw new Error('Unrecognized transport disruption');
     if (host !== 'fallback2.invalid') return new Response('Service unavailable', { status: 503 });
     return new Response(JSON.stringify({ jsonrpc: '2.0', id, result: 'signature' }));
   };
@@ -43,9 +46,16 @@ test('real proxy sends identical signed bytes through both fallbacks and stops o
   const bytes = Buffer.from([8, 2, 1, 7]);
   assert.equal(await connection.sendRawTransaction(bytes), 'signature');
   assert.deepEqual(calls, ['main', 'fallback', 'fallback2'].map(role => [role + '.invalid', bytes.toString('base64')]));
+  assert.equal(readState(file).orderedRouting.active, 'fallback2');
+  incomplete = true;
+  writeStateSync(file, state);
+  assert.equal(await connection.sendRawTransaction(bytes), 'signature');
+  assert.equal(readState(file).orderedRouting.active, 'fallback2');
+  assert.deepEqual(calls.splice(3), calls.slice(0, 3));
   quota = true;
   writeStateSync(file, state);
   await assert.rejects(connection.sendRawTransaction(bytes), /429|too many requests/i);
+  assert.equal(readState(file).orderedRouting?.active, undefined);
   assert.equal(calls.length, 4);
   assert.equal(calls[3][0], 'main.invalid');
 });

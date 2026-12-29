@@ -721,7 +721,9 @@ function renderRpcLimiterStatus(status) {
   rpcLimiterFallback2UrlEl.value = status.providers?.fallback2?.url || '';
   rpcLimiterStatePathEl.textContent = status.path || '—';
 
-  const activeParts = ['Active: ' + (rpcRoles[status.activeProvider] || 'Unavailable')];
+  const activeParts = [status.lastSwitch
+    ? 'Last confirmed: ' + (rpcRoles[status.activeProvider] || 'Unavailable')
+    : 'Awaiting first successful RPC response'];
   for (const [role, label] of Object.entries(rpcRoles)) {
     if (status.providers?.[role]?.cooldown) activeParts.push(label + ' unavailable');
   }

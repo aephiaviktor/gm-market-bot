@@ -533,7 +533,7 @@ function getRpcLimiterStatus() {
   }
   const now = Date.now();
   const providers = state.providers || { main: {}, fallback: {} };
-  const { availableRole } = require('rpc_limiter/failover');
+  const confirmed = state.orderedRouting?.verified ? state.orderedRouting : null;
   const describe = (provider = {}) => {
     const until = Math.max(provider.unavailableUntilMs || 0, provider.cooldownUntilMs || 0, provider.quotaExhaustedUntilMs || 0);
     return {
@@ -549,8 +549,8 @@ function getRpcLimiterStatus() {
       fallback: describe(providers.fallback),
       fallback2: describe(providers.fallback2),
     },
-    activeProvider: availableRole(state, now),
-    lastSwitch: state.orderedRouting || null,
+    activeProvider: confirmed?.active || null,
+    lastSwitch: confirmed,
     buckets: state.buckets || {},
     updatedBy: state.updatedBy || '',
     updatedAt: state.updatedAt || '',
